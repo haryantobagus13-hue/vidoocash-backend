@@ -45,6 +45,9 @@ app.use("/api/withdrawals", withdrawalRoutes);
 const checkinRoutes = require("./checkin");
 app.use("/api/checkin", checkinRoutes);
 
+const videoRoutes = require("./videos");
+app.use("/api/videos", videoRoutes);
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
