@@ -1,14 +1,9 @@
 
 const express = require("express");
-const crypto = require("crypto");
 const db = require("./database");
 const requireAuth = require("./auth-middleware");
 
 const router = express.Router();
-
-function createReferralCode() {
-  return crypto.randomBytes(5).toString("hex").toUpperCase();
-}
 
 // Melihat kode referral sendiri
 router.get("/my-code", requireAuth, async (req, res) => {
@@ -34,54 +29,105 @@ router.get("/my-code", requireAuth, async (req, res) => {
   } catch (error) {
     res.status(500).json({
       success: false,
-      message: "Struktur referral belum tersedia."
+      message: "Gagal mengambil kode referral."
     });
   }
 });
 
 // Memasukkan kode referral teman
 router.post("/apply", requireAuth, async (req, res) => {
-  const code = String(req.body.code || "")
+  const code = String(req.body?.code || "")
     .trim()
     .toUpperCase();
 
-  if (!code) {
+  if (!code || code.length > 20) {
     return res.status(400).json({
       success: false,
-      message: "Kode referral wajib diisi."
+      message: "Kode referral tidak valid."
     });
   }
 
+  const client = await db.connect();
+
   try {
-    const result = await db.query(
-      `SELECT id FROM users
+    await client.query("BEGIN");
+
+    const invitee = await client.query(
+      `SELECT id
+       FROM users
+       WHERE id = $1
+       FOR UPDATE`,
+      [req.user.id]
+    );
+
+    if (!invitee.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({
+        success: false,
+        message: "Pengguna tidak ditemukan."
+      });
+    }
+
+    const inviter = await client.query(
+      `SELECT id
+       FROM users
        WHERE referral_code = $1`,
       [code]
     );
 
-    if (!result.rows.length) {
+    if (!inviter.rows.length) {
+      await client.query("ROLLBACK");
       return res.status(404).json({
         success: false,
         message: "Kode referral tidak ditemukan."
       });
     }
 
-    if (String(result.rows[0].id) === String(req.user.id)) {
+    if (String(inviter.rows[0].id) === String(req.user.id)) {
+      await client.query("ROLLBACK");
       return res.status(400).json({
         success: false,
         message: "Tidak boleh menggunakan kode sendiri."
       });
     }
 
-    return res.status(501).json({
-      success: false,
-      message: "Pendaftaran referral menunggu struktur database dan validasi keamanan."
+    const existing = await client.query(
+      `SELECT id
+       FROM referrals
+       WHERE invitee_id = $1`,
+      [req.user.id]
+    );
+
+    if (existing.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        success: false,
+        message: "Kode referral sudah pernah digunakan."
+      });
+    }
+
+    await client.query(
+      `INSERT INTO referrals
+       (inviter_id, invitee_id, status, reward_coins)
+       VALUES ($1, $2, 'pending', 0)`,
+      [inviter.rows[0].id, req.user.id]
+    );
+
+    await client.query("COMMIT");
+
+    return res.status(201).json({
+      success: true,
+      message: "Kode referral berhasil digunakan. Hadiah menunggu verifikasi persyaratan."
     });
   } catch (error) {
-    res.status(500).json({
+    await client.query("ROLLBACK");
+
+    return res.status(500).json({
       success: false,
-      message: "Referral belum dapat diproses."
+      message: "Referral gagal diproses."
     });
+  } finally {
+    client.release();
   }
 });
 
