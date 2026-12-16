@@ -2,12 +2,17 @@
 const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
 const db = require("./database");
 
 const router = express.Router();
 
 function validEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function createReferralCode() {
+  return "VD" + crypto.randomBytes(5).toString("hex").toUpperCase();
 }
 
 // Pendaftaran pengguna
@@ -46,12 +51,37 @@ router.post("/register", async (req, res) => {
     const normalizedEmail = email.trim().toLowerCase();
     const passwordHash = await bcrypt.hash(password, 12);
 
-    const result = await client.query(
-      `INSERT INTO users (name, email, password_hash)
-       VALUES ($1, $2, $3)
-       RETURNING id, name, email`,
-      [name.trim(), normalizedEmail, passwordHash]
-    );
+    let result;
+
+    // Coba membuat kode referral unik
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const referralCode = createReferralCode();
+
+      try {
+        result = await client.query(
+          `INSERT INTO users
+           (name, email, password_hash, referral_code)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id, name, email, referral_code`,
+          [name.trim(), normalizedEmail, passwordHash, referralCode]
+        );
+        break;
+      } catch (error) {
+        const isReferralCollision =
+          error.code === "23505" &&
+          String(error.constraint || "").includes("referral_code");
+
+        if (isReferralCollision && attempt < 4) {
+          continue;
+        }
+
+        throw error;
+      }
+    }
+
+    if (!result) {
+      throw new Error("Gagal membuat kode referral.");
+    }
 
     const user = result.rows[0];
 
@@ -119,7 +149,8 @@ router.post("/login", async (req, res) => {
   try {
     const result = await db.query(
       `SELECT id, name, email, password_hash
-       FROM users WHERE email = $1`,
+       FROM users
+       WHERE email = $1`,
       [email.trim().toLowerCase()]
     );
 
