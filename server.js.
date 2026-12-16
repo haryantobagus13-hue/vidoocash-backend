@@ -30,6 +30,9 @@ app.use("/api/auth", authRoutes);
 const userRoutes = require("./user");
 app.use("/api/user", userRoutes);
 
+const walletRoutes = require("./wallet");
+app.use("/api/wallet", walletRoutes);
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
