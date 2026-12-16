@@ -42,6 +42,9 @@ app.use("/api/referral", referralRoutes);
 const withdrawalRoutes = require("./withdrawal");
 app.use("/api/withdrawals", withdrawalRoutes);
 
+const checkinRoutes = require("./checkin");
+app.use("/api/checkin", checkinRoutes);
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
