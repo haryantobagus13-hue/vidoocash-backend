@@ -6,24 +6,44 @@ const db = require("./database");
 
 const router = express.Router();
 
+function validEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 // Pendaftaran pengguna
 router.post("/register", async (req, res) => {
-  const { name, email, password } = req.body;
+  const { name, email, password } = req.body || {};
 
-  if (!name || !email || !password || password.length < 8) {
+  if (
+    typeof name !== "string" ||
+    typeof email !== "string" ||
+    typeof password !== "string" ||
+    name.trim().length < 2 ||
+    name.trim().length > 80 ||
+    !validEmail(email.trim()) ||
+    password.length < 8 ||
+    password.length > 128
+  ) {
     return res.status(400).json({
       success: false,
-      message: "Nama, email, dan password minimal 8 karakter wajib diisi."
+      message: "Periksa nama, email, dan password. Password minimal 8 karakter."
     });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  if (!process.env.JWT_SECRET) {
+    return res.status(503).json({
+      success: false,
+      message: "Konfigurasi keamanan server belum lengkap."
+    });
+  }
 
-  const client = await db.connect();
+  let client;
 
   try {
+    client = await db.connect();
     await client.query("BEGIN");
 
+    const normalizedEmail = email.trim().toLowerCase();
     const passwordHash = await bcrypt.hash(password, 12);
 
     const result = await client.query(
@@ -40,35 +60,59 @@ router.post("/register", async (req, res) => {
       [user.id]
     );
 
+    const token = jwt.sign(
+      { userId: user.id },
+      process.env.JWT_SECRET,
+      { expiresIn: "1h" }
+    );
+
     await client.query("COMMIT");
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Pendaftaran berhasil.",
+      token,
       user
     });
   } catch (error) {
-    await client.query("ROLLBACK");
+    if (client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (_) {}
+    }
 
-    res.status(error.code === "23505" ? 409 : 500).json({
+    return res.status(error.code === "23505" ? 409 : 500).json({
       success: false,
       message: error.code === "23505"
         ? "Email sudah terdaftar."
         : "Pendaftaran gagal."
     });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
 // Login pengguna
 router.post("/login", async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
 
-  if (!email || !password) {
+  if (
+    typeof email !== "string" ||
+    typeof password !== "string" ||
+    !validEmail(email.trim()) ||
+    password.length < 1 ||
+    password.length > 128
+  ) {
     return res.status(400).json({
       success: false,
-      message: "Email dan password wajib diisi."
+      message: "Email atau password tidak valid."
+    });
+  }
+
+  if (!process.env.JWT_SECRET) {
+    return res.status(503).json({
+      success: false,
+      message: "Konfigurasi keamanan server belum lengkap."
     });
   }
 
@@ -96,20 +140,13 @@ router.post("/login", async (req, res) => {
       });
     }
 
-    if (!process.env.JWT_SECRET) {
-      return res.status(503).json({
-        success: false,
-        message: "Konfigurasi server belum lengkap."
-      });
-    }
-
     const token = jwt.sign(
       { userId: user.id },
       process.env.JWT_SECRET,
       { expiresIn: "1h" }
     );
 
-    res.json({
+    return res.json({
       success: true,
       message: "Login berhasil.",
       token,
@@ -120,7 +157,7 @@ router.post("/login", async (req, res) => {
       }
     });
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Login gagal."
     });
