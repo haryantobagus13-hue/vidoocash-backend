@@ -2,10 +2,17 @@
 {
   "name": "vidoocash-api",
   "main": "worker.js",
-  "compatibility_date": "2026-12-17",
+  "compatibility_date": "2026-12-16",
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "preview_urls": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true
+    }
+  },
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
