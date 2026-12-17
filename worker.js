@@ -1,5 +1,6 @@
 
 import { Client } from "pg";
+import bcrypt from "bcryptjs";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -17,6 +18,81 @@ function json(data, status = 200) {
   });
 }
 
+// Membuat kode Base64 URL-safe
+function base64url(data) {
+  let binary = "";
+  for (const byte of data) {
+    binary += String.fromCharCode(byte);
+  }
+
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+// Membuat JWT menggunakan Web Crypto
+async function createToken(userId, secret) {
+  const now = Math.floor(Date.now() / 1000);
+
+  const header = {
+    alg: "HS256",
+    typ: "JWT"
+  };
+
+  const payload = {
+    userId,
+    iat: now,
+    exp: now + 3600
+  };
+
+  const encoder = new TextEncoder();
+
+  const unsigned =
+    base64url(encoder.encode(JSON.stringify(header))) +
+    "." +
+    base64url(encoder.encode(JSON.stringify(payload)));
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(unsigned)
+  );
+
+  return unsigned + "." + base64url(new Uint8Array(signature));
+}
+
+// Membuat kode referral acak
+function createReferralCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(5));
+
+  const random = Array.from(bytes)
+    .map(byte => byte.toString(16).padStart(2, "0"))
+    .join("");
+
+  return "VD" + random.toUpperCase();
+}
+
+// Validasi email
+function validEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+// Membuat koneksi database
+function createClient(env) {
+  return new Client({
+    connectionString: env.HYPERDRIVE.connectionString
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -29,7 +105,10 @@ export default {
     }
 
     if (url.pathname === "/") {
-      return json({ app: "VidooCash", status: "online" });
+      return json({
+        app: "VidooCash",
+        status: "online"
+      });
     }
 
     if (url.pathname === "/api/health") {
@@ -40,37 +119,57 @@ export default {
       });
     }
 
-    if (
-      url.pathname === "/api/test-db" ||
-      url.pathname === "/api/check-tables"
-    ) {
-      if (url.pathname === "/api/check-tables" &&
-          request.headers.get("Authorization") !==
-          `Bearer ${env.ADMIN_SECRET}`) {
-        return json({ success: false, message: "Akses ditolak." }, 401);
-      }
-
-      const client = new Client({
-        connectionString: env.HYPERDRIVE.connectionString
-      });
+    // Tes koneksi database
+    if (url.pathname === "/api/test-db") {
+      const client = createClient(env);
 
       try {
         await client.connect();
 
-        if (url.pathname === "/api/test-db") {
-          const result = await client.query("SELECT NOW() AS database_time");
-          return json({
-            success: true,
-            message: "Koneksi Neon berhasil!",
-            databaseTime: result.rows[0].database_time
-          });
-        }
+        const result = await client.query(
+          "SELECT NOW() AS database_time"
+        );
+
+        return json({
+          success: true,
+          message: "Koneksi Neon berhasil!",
+          databaseTime: result.rows[0].database_time
+        });
+      } catch (error) {
+        console.error("Database error:", error.message);
+
+        return json({
+          success: false,
+          message: "Koneksi database gagal."
+        }, 500);
+      } finally {
+        await client.end().catch(() => {});
+      }
+    }
+
+    // Pemeriksaan tabel khusus admin
+    if (url.pathname === "/api/check-tables") {
+      if (
+        !env.ADMIN_SECRET ||
+        request.headers.get("Authorization") !==
+        `Bearer ${env.ADMIN_SECRET}`
+      ) {
+        return json({
+          success: false,
+          message: "Akses ditolak."
+        }, 401);
+      }
+
+      const client = createClient(env);
+
+      try {
+        await client.connect();
 
         const result = await client.query(`
           SELECT table_name
           FROM information_schema.tables
           WHERE table_schema = 'public'
-            AND table_type = 'BASE TABLE'
+          AND table_type = 'BASE TABLE'
           ORDER BY table_name
         `);
 
@@ -80,11 +179,242 @@ export default {
           tables: result.rows.map(row => row.table_name)
         });
       } catch (error) {
-        console.error("Database query failed:", error.message);
+        console.error("Table check error:", error.message);
+
         return json({
           success: false,
           message: "Pemeriksaan database gagal."
         }, 500);
+      } finally {
+        await client.end().catch(() => {});
+      }
+    }
+
+    // REGISTRASI
+    if (
+      url.pathname === "/api/auth/register" &&
+      request.method === "POST"
+    ) {
+      if (!env.JWT_SECRET) {
+        return json({
+          success: false,
+          message: "Konfigurasi keamanan belum tersedia."
+        }, 503);
+      }
+
+      let body;
+
+      try {
+        body = await request.json();
+      } catch {
+        return json({
+          success: false,
+          message: "Format permintaan tidak valid."
+        }, 400);
+      }
+
+      const { name, email, password } = body || {};
+
+      if (
+        typeof name !== "string" ||
+        typeof email !== "string" ||
+        typeof password !== "string" ||
+        name.trim().length < 2 ||
+        name.trim().length > 80 ||
+        !validEmail(email.trim()) ||
+        password.length < 8 ||
+        password.length > 128
+      ) {
+        return json({
+          success: false,
+          message: "Periksa nama, email, dan password. Password minimal 8 karakter."
+        }, 400);
+      }
+
+      const normalizedEmail = email.trim().toLowerCase();
+      const passwordHash = await bcrypt.hash(password, 12);
+
+      const client = createClient(env);
+
+      try {
+        await client.connect();
+        await client.query("BEGIN");
+
+        let result;
+
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const referralCode = createReferralCode();
+
+          try {
+            result = await client.query(
+              `INSERT INTO users
+               (name, email, password_hash, referral_code)
+               VALUES ($1, $2, $3, $4)
+               RETURNING id, name, email, referral_code`,
+              [
+                name.trim(),
+                normalizedEmail,
+                passwordHash,
+                referralCode
+              ]
+            );
+
+            break;
+          } catch (error) {
+            const collision =
+              error.code === "23505" &&
+              String(error.constraint || "").includes("referral_code");
+
+            if (collision && attempt < 4) {
+              continue;
+            }
+
+            throw error;
+          }
+        }
+
+        if (!result) {
+          throw new Error("Gagal membuat kode referral.");
+        }
+
+        const user = result.rows[0];
+
+        await client.query(
+          "INSERT INTO wallets (user_id) VALUES ($1)",
+          [user.id]
+        );
+
+        const token = await createToken(
+          user.id,
+          env.JWT_SECRET
+        );
+
+        await client.query("COMMIT");
+
+        return json({
+          success: true,
+          message: "Pendaftaran berhasil.",
+          token,
+          user
+        }, 201);
+
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+
+        console.error("Registration error:", error.message);
+
+        if (error.code === "23505") {
+          return json({
+            success: false,
+            message: "Email sudah terdaftar."
+          }, 409);
+        }
+
+        return json({
+          success: false,
+          message: "Pendaftaran gagal."
+        }, 500);
+
+      } finally {
+        await client.end().catch(() => {});
+      }
+    }
+
+    // LOGIN
+    if (
+      url.pathname === "/api/auth/login" &&
+      request.method === "POST"
+    ) {
+      if (!env.JWT_SECRET) {
+        return json({
+          success: false,
+          message: "Konfigurasi keamanan belum tersedia."
+        }, 503);
+      }
+
+      let body;
+
+      try {
+        body = await request.json();
+      } catch {
+        return json({
+          success: false,
+          message: "Format permintaan tidak valid."
+        }, 400);
+      }
+
+      const { email, password } = body || {};
+
+      if (
+        typeof email !== "string" ||
+        typeof password !== "string" ||
+        !validEmail(email.trim()) ||
+        password.length < 1 ||
+        password.length > 128
+      ) {
+        return json({
+          success: false,
+          message: "Email atau password tidak valid."
+        }, 400);
+      }
+
+      const client = createClient(env);
+
+      try {
+        await client.connect();
+
+        const result = await client.query(
+          `SELECT id, name, email, password_hash
+           FROM users
+           WHERE email = $1`,
+          [email.trim().toLowerCase()]
+        );
+
+        if (!result.rows.length) {
+          return json({
+            success: false,
+            message: "Email atau password salah."
+          }, 401);
+        }
+
+        const user = result.rows[0];
+
+        const valid = await bcrypt.compare(
+          password,
+          user.password_hash
+        );
+
+        if (!valid) {
+          return json({
+            success: false,
+            message: "Email atau password salah."
+          }, 401);
+        }
+
+        const token = await createToken(
+          user.id,
+          env.JWT_SECRET
+        );
+
+        return json({
+          success: true,
+          message: "Login berhasil.",
+          token,
+          user: {
+            id: user.id,
+            name: user.name,
+            email: user.email
+          }
+        });
+
+      } catch (error) {
+        console.error("Login error:", error.message);
+
+        return json({
+          success: false,
+          message: "Login gagal."
+        }, 500);
+
       } finally {
         await client.end().catch(() => {});
       }
