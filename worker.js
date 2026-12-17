@@ -77,3 +77,5 @@ export default {
     }, 404);
   }
 };
+
+// GitHub deployment test
