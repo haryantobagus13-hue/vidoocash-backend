@@ -1,0 +1,15 @@
+
+{
+  "name": "vidoocash-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-18",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "7f15e85e37b64021b021ec6bbc8337fc"
+    }
+  ]
+}
