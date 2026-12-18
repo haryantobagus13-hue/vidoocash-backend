@@ -93,6 +93,49 @@ function createClient(env) {
   });
 }
 
+async function verifyToken(token, secret) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+
+    const encoder = new TextEncoder();
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+
+    const signature = Uint8Array.from(
+      atob(parts[2].replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - parts[2].length % 4) % 4)),
+      c => c.charCodeAt(0)
+    );
+
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      signature,
+      encoder.encode(parts[0] + "." + parts[1])
+    );
+
+    if (!valid) return null;
+
+    const payload = JSON.parse(
+      atob(parts[1].replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - parts[1].length % 4) % 4))
+    );
+
+    if (!payload.userId || payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -420,6 +463,84 @@ export default {
       }
     }
 
+    // PROFIL PENGGUNA
+    if (
+      url.pathname === "/api/user/profile" &&
+      request.method === "GET"
+    ) {
+      if (!env.JWT_SECRET) {
+        return json({
+          success: false,
+          message: "Konfigurasi keamanan belum tersedia."
+        }, 503);
+      }
+
+      const authorization = request.headers.get("Authorization") || "";
+      const token = authorization.startsWith("Bearer ")
+        ? authorization.slice(7)
+        : "";
+
+      const payload = await verifyToken(token, env.JWT_SECRET);
+
+      if (!payload) {
+        return json({
+          success: false,
+          message: "Token tidak valid atau sudah kedaluwarsa."
+        }, 401);
+      }
+
+      const client = createClient(env);
+
+      try {
+        await client.connect();
+
+        const result = await client.query(
+          `SELECT
+             u.id,
+             u.name,
+             u.email,
+             u.referral_code,
+             COALESCE(w.coins, 0) AS coins,
+             COALESCE(w.earned_coins, 0) AS earned_coins,
+             COALESCE(w.purchased_coins, 0) AS purchased_coins,
+             EXISTS (
+               SELECT 1
+               FROM vip_subscriptions v
+               WHERE v.user_id = u.id
+               AND v.expires_at > NOW()
+             ) AS is_vip
+           FROM users u
+           LEFT JOIN wallets w ON w.user_id = u.id
+           WHERE u.id = $1`,
+          [payload.userId]
+        );
+
+        if (!result.rows.length) {
+          return json({
+            success: false,
+            message: "Pengguna tidak ditemukan."
+          }, 404);
+        }
+
+        return json({
+          success: true,
+          message: "Profil berhasil diambil.",
+          user: result.rows[0]
+        });
+
+      } catch (error) {
+        console.error("Profile error:", error.message);
+
+        return json({
+          success: false,
+          message: "Gagal mengambil profil."
+        }, 500);
+
+      } finally {
+        await client.end().catch(() => {});
+      }
+    }
+    
     return json({
       success: false,
       message: "Endpoint tidak ditemukan."
