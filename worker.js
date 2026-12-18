@@ -540,6 +540,70 @@ export default {
         await client.end().catch(() => {});
       }
     }
+
+// SALDO KOIN PENGGUNA
+if (
+  url.pathname === "/api/user/wallet" &&
+  request.method === "GET"
+) {
+  if (!env.JWT_SECRET) {
+    return json({
+      success: false,
+      message: "Konfigurasi keamanan belum tersedia."
+    }, 503);
+  }
+
+  const authorization = request.headers.get("Authorization") || "";
+  const token = authorization.startsWith("Bearer ")
+    ? authorization.slice(7)
+    : "";
+
+  const payload = await verifyToken(token, env.JWT_SECRET);
+
+  if (!payload) {
+    return json({
+      success: false,
+      message: "Token tidak valid atau sudah kedaluwarsa."
+    }, 401);
+  }
+
+  const client = createClient(env);
+
+  try {
+    await client.connect();
+
+    const result = await client.query(
+      `SELECT coins, earned_coins, purchased_coins
+       FROM wallets
+       WHERE user_id = $1`,
+      [payload.userId]
+    );
+
+    if (!result.rows.length) {
+      return json({
+        success: false,
+        message: "Dompet pengguna tidak ditemukan."
+      }, 404);
+    }
+
+    return json({
+      success: true,
+      message: "Saldo koin berhasil diambil.",
+      wallet: result.rows[0]
+    });
+
+  } catch (error) {
+    console.error("Wallet error:", error.message);
+
+    return json({
+      success: false,
+      message: "Gagal mengambil saldo koin."
+    }, 500);
+
+  } finally {
+    await client.end().catch(() => {});
+  }
+}    
     
     return json({
       success: false,
