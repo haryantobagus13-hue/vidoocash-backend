@@ -541,6 +541,70 @@ export default {
       }
     }
 
+// STATUS CHECK-IN HARIAN
+if (
+  url.pathname === "/api/checkin/status" &&
+  request.method === "GET"
+) {
+
+if (!env.JWT_SECRET) {
+  return json({
+    success: false,
+    message: "Konfigurasi keamanan belum tersedia."
+  }, 503);
+}  
+  
+  const authorization = request.headers.get("Authorization") || "";
+  const token = authorization.startsWith("Bearer ")
+    ? authorization.slice(7)
+    : "";
+
+  const payload = await verifyToken(token, env.JWT_SECRET);
+
+  if (!payload) {
+    return json({
+      success: false,
+      message: "Token tidak valid atau sudah kedaluwarsa."
+    }, 401);
+  }
+
+  const client = createClient(env);
+
+  try {
+    await client.connect();
+
+    const result = await client.query(
+      `SELECT checkin_date, ad_verified
+       FROM daily_checkins
+       WHERE user_id = $1
+       AND checkin_date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date`,
+      [payload.userId]
+    );
+
+    return json({
+      success: true,
+      checkedIn: result.rows.length > 0,
+      rewardCoins: 20,
+      rewardEnabled: false,
+      adVerified: result.rows.length > 0
+        ? result.rows[0].ad_verified
+        : false,
+      message: "Hadiah menunggu verifikasi iklan."
+    });
+
+  } catch (error) {
+    console.error("Check-in status error:", error.message);
+
+    return json({
+      success: false,
+      message: "Gagal memeriksa status check-in."
+    }, 500);
+
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+    
 // SALDO KOIN PENGGUNA
 if (
   url.pathname === "/api/user/wallet" &&
