@@ -1,3 +1,4 @@
+
 import { Client } from "pg";
 import bcrypt from "bcryptjs";
 
@@ -10,7 +11,10 @@ const corsHeaders = {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" }
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json"
+    }
   });
 }
 
@@ -18,24 +22,31 @@ function base64url(value) {
   const bytes = new TextEncoder().encode(value);
   let binary = "";
   bytes.forEach(byte => binary += String.fromCharCode(byte));
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
 }
 
 function decodeBase64url(value) {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
   const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
   const binary = atob(padded);
-  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
   return new TextDecoder().decode(bytes);
 }
 
 async function createToken(user, secret) {
-  const header = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const header = base64url(JSON.stringify({
+    alg: "HS256",
+    typ: "JWT"
+  }));
+
   const payload = base64url(JSON.stringify({
     sub: user.id,
     email: user.email,
     role: user.role || "user",
-    exp: Math.floor(Date.now() / 1000) + (7 * 24 * 60 * 60)
+    exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60
   }));
 
   const unsignedToken = `${header}.${payload}`;
@@ -55,7 +66,9 @@ async function createToken(user, secret) {
   );
 
   let binary = "";
-  new Uint8Array(signature).forEach(byte => binary += String.fromCharCode(byte));
+  new Uint8Array(signature).forEach(byte => {
+    binary += String.fromCharCode(byte);
+  });
 
   const encoded = btoa(binary)
     .replace(/\+/g, "-")
@@ -85,9 +98,10 @@ async function verifyToken(token, secret) {
     const signature = parts[2].replace(/-/g, "+").replace(/_/g, "/");
     const padded = signature + "=".repeat((4 - signature.length % 4) % 4);
     const binary = atob(padded);
+
     const bytes = Uint8Array.from(
       binary,
-      character => character.charCodeAt(0)
+      c => c.charCodeAt(0)
     );
 
     const valid = await crypto.subtle.verify(
@@ -124,7 +138,7 @@ function validEmail(email) {
 }
 
 function createClient(env) {
-  if (!env.HYPERDRIVE || !env.HYPERDRIVE.connectionString) {
+  if (!env.HYPERDRIVE?.connectionString) {
     throw new Error("Hyperdrive belum dikonfigurasi.");
   }
 
@@ -219,6 +233,7 @@ export default {
       });
     }
 
+    // HEALTH CHECK
     if (path === "/api/health" && request.method === "GET") {
       return json({
         success: true,
@@ -227,6 +242,7 @@ export default {
       });
     }
 
+    // TEST DATABASE
     if (path === "/api/test-db" && request.method === "GET") {
       let client;
 
@@ -245,16 +261,13 @@ export default {
         });
       } catch (error) {
         console.error("Database test error:", error.message);
-
-        return json({
-          success: false,
-          message: "Koneksi database gagal."
-        }, 500);
+        return databaseUnavailable("Koneksi database gagal.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
+    // CHECK TABLES
     if (path === "/api/check-tables" && request.method === "GET") {
       const authorization = request.headers.get("Authorization") || "";
 
@@ -287,20 +300,13 @@ export default {
         });
       } catch (error) {
         console.error("Check tables error:", error.message);
-
-        return json({
-          success: false,
-          message: "Gagal memeriksa tabel."
-        }, 500);
+        return databaseUnavailable("Gagal memeriksa tabel.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // PENDAFTARAN
-    // =========================
-
     if (path === "/api/auth/register" && request.method === "POST") {
       let body;
 
@@ -339,10 +345,9 @@ export default {
       }
 
       if (!env.JWT_SECRET) {
-        return json({
-          success: false,
-          message: "Konfigurasi keamanan server belum lengkap."
-        }, 503);
+        return databaseUnavailable(
+          "Konfigurasi keamanan server belum lengkap."
+        );
       }
 
       let client;
@@ -371,11 +376,7 @@ export default {
 
         const userResult = await client.query(`
           INSERT INTO users (
-            name,
-            email,
-            password_hash,
-            referral_code,
-            role
+            name, email, password_hash, referral_code, role
           )
           VALUES ($1, $2, $3, $4, 'user')
           RETURNING id, name, email, role
@@ -388,31 +389,19 @@ export default {
 
         const user = userResult.rows[0];
 
+        // Bonus pendaftaran 500 koin tetap dipertahankan.
         await client.query(`
           INSERT INTO wallets (
-            user_id,
-            coins,
-            earned_coins,
-            purchased_coins
+            user_id, coins, earned_coins, purchased_coins
           )
           VALUES ($1, 500, 500, 0)
         `, [user.id]);
 
         await client.query(`
           INSERT INTO coin_transactions (
-            user_id,
-            coin_type,
-            amount,
-            description,
-            reference_id
+            user_id, coin_type, amount, description, reference_id
           )
-          VALUES (
-            $1,
-            'earned',
-            500,
-            'Bonus pendaftaran',
-            $2
-          )
+          VALUES ($1, 'earned', 500, 'Bonus pendaftaran', $2)
         `, [
           user.id,
           `register-${user.id}`
@@ -435,19 +424,15 @@ export default {
 
         console.error("Register error:", error.message);
 
-        return json({
-          success: false,
-          message: "Pendaftaran gagal. Silakan coba lagi."
-        }, 500);
+        return databaseUnavailable(
+          "Pendaftaran gagal. Silakan coba lagi."
+        );
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // LOGIN
-    // =========================
-
     if (path === "/api/auth/login" && request.method === "POST") {
       let body;
 
@@ -471,10 +456,9 @@ export default {
       }
 
       if (!env.JWT_SECRET) {
-        return json({
-          success: false,
-          message: "Konfigurasi keamanan server belum lengkap."
-        }, 503);
+        return databaseUnavailable(
+          "Konfigurasi keamanan server belum lengkap."
+        );
       }
 
       let client;
@@ -520,20 +504,13 @@ export default {
         });
       } catch (error) {
         console.error("Login error:", error.message);
-
-        return json({
-          success: false,
-          message: "Login gagal. Silakan coba lagi."
-        }, 500);
+        return databaseUnavailable("Login gagal. Silakan coba lagi.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // PROFIL PENGGUNA DAN VIP
-    // =========================
-
     if (path === "/api/user/profile" && request.method === "GET") {
       const user = await getAuthenticatedUser(request, env);
 
@@ -571,15 +548,10 @@ export default {
 
           FROM users u
 
-          LEFT JOIN wallets w
-            ON w.user_id = u.id
+          LEFT JOIN wallets w ON w.user_id = u.id
 
           LEFT JOIN LATERAL (
-            SELECT
-              id,
-              plan,
-              starts_at,
-              expires_at
+            SELECT id, plan, starts_at, expires_at
             FROM vip_subscriptions
             WHERE user_id = u.id
               AND starts_at <= NOW()
@@ -609,7 +581,6 @@ export default {
         });
       } catch (error) {
         console.error("Profile error:", error.message);
-
         return databaseUnavailable(
           "Gagal mengambil profil. Silakan coba lagi."
         );
@@ -618,10 +589,7 @@ export default {
       }
     }
 
-    // =========================
     // STATUS CHECK-IN HARIAN
-    // =========================
-
     if (path === "/api/checkin/status" && request.method === "GET") {
       const user = await getAuthenticatedUser(request, env);
 
@@ -629,9 +597,7 @@ export default {
         return databaseUnavailable();
       }
 
-      if (!user) {
-        return unauthorized("Silakan login kembali.");
-      }
+      if (!user) return unauthorized("Silakan login kembali.");
 
       let client;
 
@@ -640,35 +606,147 @@ export default {
         await client.connect();
 
         const result = await client.query(`
-          SELECT checkin_date, ad_verified
+          SELECT checkin_date
           FROM daily_checkins
           WHERE user_id = $1
-            AND checkin_date = CURRENT_DATE
+            AND checkin_date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+          LIMIT 1
         `, [user.id]);
+
+        const checkedIn = result.rows.length > 0;
 
         return json({
           success: true,
-          checkedIn: result.rows.length > 0,
+          checkedIn,
           rewardCoins: 20,
-          rewardEnabled: false,
-          message: "Hadiah check-in menunggu verifikasi iklan."
+          rewardEnabled: true,
+          message: checkedIn
+            ? "Check-in hari ini sudah berhasil."
+            : "Kamu bisa klaim 20 koin gratis hari ini."
         });
       } catch (error) {
         console.error("Check-in status error:", error.message);
-
-        return json({
-          success: false,
-          message: "Gagal mengambil status check-in."
-        }, 500);
+        return databaseUnavailable(
+          "Gagal mengambil status check-in."
+        );
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
-    // DOMPET PENGGUNA
-    // =========================
+    // KLAIM CHECK-IN GRATIS 20 KOIN
+    if (path === "/api/checkin/claim" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
 
+      if (authenticationDatabaseError(user)) {
+        return databaseUnavailable();
+      }
+
+      if (!user) return unauthorized("Silakan login kembali.");
+
+      let client;
+
+      try {
+        client = createClient(env);
+        await client.connect();
+        await client.query("BEGIN");
+
+        // Hanya satu klaim per pengguna per tanggal Jakarta.
+        const claim = await client.query(`
+          INSERT INTO daily_checkins (
+            user_id,
+            checkin_date,
+            ad_verified
+          )
+          VALUES (
+            $1,
+            (NOW() AT TIME ZONE 'Asia/Jakarta')::date,
+            FALSE
+          )
+          ON CONFLICT (user_id, checkin_date)
+          DO NOTHING
+          RETURNING checkin_date
+        `, [user.id]);
+
+        if (!claim.rows.length) {
+          await client.query("ROLLBACK");
+
+          return json({
+            success: false,
+            alreadyClaimed: true,
+            rewardCoins: 20,
+            message: "Check-in hari ini sudah diklaim."
+          }, 409);
+        }
+
+        // Tambahkan saldo dan total koin yang diperoleh.
+        const wallet = await client.query(`
+          INSERT INTO wallets (
+            user_id,
+            coins,
+            earned_coins,
+            purchased_coins
+          )
+          VALUES ($1, 20, 20, 0)
+
+          ON CONFLICT (user_id)
+          DO UPDATE SET
+            coins = wallets.coins + 20,
+            earned_coins = wallets.earned_coins + 20,
+            updated_at = NOW()
+
+          RETURNING coins, earned_coins, purchased_coins
+        `, [user.id]);
+
+        const checkinDate = claim.rows[0].checkin_date;
+        const dateText = String(checkinDate).slice(0, 10);
+
+        await client.query(`
+          INSERT INTO coin_transactions (
+            user_id,
+            coin_type,
+            amount,
+            description,
+            reference_id
+          )
+          VALUES (
+            $1,
+            'earned',
+            20,
+            'Hadiah check-in harian',
+            $2
+          )
+        `, [
+          user.id,
+          `checkin-${user.id}-${dateText}`
+        ]);
+
+        await client.query("COMMIT");
+
+        return json({
+          success: true,
+          alreadyClaimed: false,
+          rewardCoins: 20,
+          checkinDate: dateText,
+          wallet: wallet.rows[0],
+          message: "Berhasil! 20 koin check-in sudah ditambahkan."
+        });
+      } catch (error) {
+        if (client) {
+          await client.query("ROLLBACK").catch(() => {});
+        }
+
+        console.error("Check-in claim error:", error.message);
+
+        return databaseUnavailable(
+          "Klaim check-in gagal. Silakan coba lagi."
+        );
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    // DOMPET PENGGUNA
     if (path === "/api/user/wallet" && request.method === "GET") {
       const user = await getAuthenticatedUser(request, env);
 
@@ -676,9 +754,7 @@ export default {
         return databaseUnavailable();
       }
 
-      if (!user) {
-        return unauthorized("Silakan login kembali.");
-      }
+      if (!user) return unauthorized("Silakan login kembali.");
 
       let client;
 
@@ -702,20 +778,13 @@ export default {
         });
       } catch (error) {
         console.error("Wallet error:", error.message);
-
-        return json({
-          success: false,
-          message: "Gagal mengambil data dompet."
-        }, 500);
+        return databaseUnavailable("Gagal mengambil data dompet.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // ADMIN: TAMBAH VIDEO
-    // =========================
-
     if (path === "/api/admin/videos" && request.method === "POST") {
       const user = await getAuthenticatedUser(request, env);
 
@@ -723,9 +792,7 @@ export default {
         return databaseUnavailable();
       }
 
-      if (!user) {
-        return unauthorized("Silakan login sebagai admin.");
-      }
+      if (!user) return unauthorized("Silakan login sebagai admin.");
 
       if (user.role !== "admin") {
         return json({
@@ -763,6 +830,19 @@ export default {
         }, 400);
       }
 
+      try {
+        const parsedUrl = new URL(videoUrl);
+
+        if (!["https:", "http:"].includes(parsedUrl.protocol)) {
+          throw new Error("URL tidak valid.");
+        }
+      } catch {
+        return json({
+          success: false,
+          message: "URL video tidak valid."
+        }, 400);
+      }
+
       let client;
 
       try {
@@ -782,20 +862,16 @@ export default {
         `, [
           title,
           description,
-          thumbnailUrl
+          thumbnailUrl,
         ]);
 
         const series = seriesResult.rows[0];
         const totalEpisodes = Math.ceil(durationSeconds / 120);
 
-        for (
-          let episodeNumber = 1;
-          episodeNumber <= totalEpisodes;
-          episodeNumber++
-        ) {
-          const startSeconds = (episodeNumber - 1) * 120;
+        for (let number = 1; number <= totalEpisodes; number++) {
+          const startSeconds = (number - 1) * 120;
           const endSeconds = Math.min(
-            episodeNumber * 120,
+            number * 120,
             durationSeconds
           );
 
@@ -815,8 +891,8 @@ export default {
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
           `, [
             series.id,
-            episodeNumber,
-            `${title} - Episode ${episodeNumber}`,
+            number,
+            `${title} - Episode ${number}`,
             description,
             videoUrl,
             thumbnailUrl,
@@ -839,21 +915,16 @@ export default {
           await client.query("ROLLBACK").catch(() => {});
         }
 
-        console.error("Admin video upload error:", error.message);
-
-        return json({
-          success: false,
-          message: "Gagal menambahkan serial video."
-        }, 500);
+        console.error("Admin video error:", error.message);
+        return databaseUnavailable(
+          "Gagal menambahkan serial video."
+        );
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // DAFTAR VIDEO DAN PENCARIAN
-    // =========================
-
     if (path === "/api/videos" && request.method === "GET") {
       const search = String(
         url.searchParams.get("q") || ""
@@ -890,10 +961,7 @@ export default {
           GROUP BY s.id
           ORDER BY s.created_at DESC
           LIMIT 100
-        `, [
-          search,
-          `%${search}%`
-        ]);
+        `, [search, `%${search}%`]);
 
         return json({
           success: true,
@@ -901,20 +969,15 @@ export default {
         });
       } catch (error) {
         console.error("Video list error:", error.message);
-
-        return json({
-          success: false,
-          message: "Gagal mengambil daftar video."
-        }, 500);
+        return databaseUnavailable(
+          "Gagal mengambil daftar video."
+        );
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // RIWAYAT TONTONAN: AMBIL
-    // =========================
-
     if (
       path === "/api/user/watch-history" &&
       request.method === "GET"
@@ -925,9 +988,7 @@ export default {
         return databaseUnavailable();
       }
 
-      if (!user) {
-        return unauthorized("Silakan login kembali.");
-      }
+      if (!user) return unauthorized("Silakan login kembali.");
 
       let client;
 
@@ -974,7 +1035,6 @@ export default {
         });
       } catch (error) {
         console.error("Watch history read error:", error.message);
-
         return databaseUnavailable(
           "Gagal mengambil riwayat tontonan."
         );
@@ -983,10 +1043,7 @@ export default {
       }
     }
 
-    // =========================
     // RIWAYAT TONTONAN: SIMPAN
-    // =========================
-
     if (
       path === "/api/user/watch-history" &&
       request.method === "POST"
@@ -997,9 +1054,7 @@ export default {
         return databaseUnavailable();
       }
 
-      if (!user) {
-        return unauthorized("Silakan login kembali.");
-      }
+      if (!user) return unauthorized("Silakan login kembali.");
 
       let body;
 
@@ -1018,14 +1073,10 @@ export default {
       const position = Number(body.position_seconds);
 
       if (
-        !Number.isSafeInteger(seriesId) ||
-        seriesId <= 0 ||
-        !Number.isSafeInteger(episodeId) ||
-        episodeId <= 0 ||
-        !Number.isSafeInteger(episodeNumber) ||
-        episodeNumber <= 0 ||
-        !Number.isFinite(position) ||
-        position < 0
+        !Number.isSafeInteger(seriesId) || seriesId <= 0 ||
+        !Number.isSafeInteger(episodeId) || episodeId <= 0 ||
+        !Number.isSafeInteger(episodeNumber) || episodeNumber <= 0 ||
+        !Number.isFinite(position) || position < 0
       ) {
         return json({
           success: false,
@@ -1053,11 +1104,7 @@ export default {
             AND e.episode_number = $3
             AND e.is_published = TRUE
             AND s.is_published = TRUE
-        `, [
-          episodeId,
-          seriesId,
-          episodeNumber
-        ]);
+        `, [episodeId, seriesId, episodeNumber]);
 
         if (!validEpisode.rows.length) {
           return json({
@@ -1097,7 +1144,6 @@ export default {
         });
       } catch (error) {
         console.error("Watch history save error:", error.message);
-
         return databaseUnavailable(
           "Gagal menyimpan riwayat tontonan."
         );
@@ -1106,10 +1152,7 @@ export default {
       }
     }
 
-    // =========================
     // DETAIL VIDEO DAN EPISODE
-    // =========================
-
     const videoDetailMatch = path.match(/^\/api\/videos\/(\d+)$/);
 
     if (videoDetailMatch && request.method === "GET") {
@@ -1165,20 +1208,15 @@ export default {
         });
       } catch (error) {
         console.error("Video detail error:", error.message);
-
-        return json({
-          success: false,
-          message: "Gagal mengambil detail video."
-        }, 500);
+        return databaseUnavailable(
+          "Gagal mengambil detail video."
+        );
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    // =========================
     // ENDPOINT TIDAK DITEMUKAN
-    // =========================
-
     return json({
       success: false,
       message: "Endpoint tidak ditemukan."
