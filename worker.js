@@ -22,10 +22,29 @@ function base64url(value) {
   const bytes = new TextEncoder().encode(value);
   let binary = "";
   bytes.forEach(byte => binary += String.fromCharCode(byte));
+
   return btoa(binary)
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
+}
+
+function decodeBase64url(value) {
+  const normalized = value
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+
+  const padded = normalized + "=".repeat(
+    (4 - normalized.length % 4) % 4
+  );
+
+  const binary = atob(padded);
+  const bytes = Uint8Array.from(
+    binary,
+    character => character.charCodeAt(0)
+  );
+
+  return new TextDecoder().decode(bytes);
 }
 
 async function createToken(user, secret) {
@@ -59,6 +78,7 @@ async function createToken(user, secret) {
 
   const signatureArray = new Uint8Array(signature);
   let binary = "";
+
   signatureArray.forEach(byte => binary += String.fromCharCode(byte));
 
   const encodedSignature = btoa(binary)
@@ -71,6 +91,8 @@ async function createToken(user, secret) {
 
 async function verifyToken(token, secret) {
   try {
+    if (!secret || !token) return null;
+
     const parts = token.split(".");
     if (parts.length !== 3) return null;
 
@@ -93,6 +115,7 @@ async function verifyToken(token, secret) {
     );
 
     const binary = atob(paddedSignature);
+
     const signatureBytes = Uint8Array.from(
       binary,
       character => character.charCodeAt(0)
@@ -107,14 +130,15 @@ async function verifyToken(token, secret) {
 
     if (!valid) return null;
 
-    const payloadString = atob(
-      parts[1].replace(/-/g, "+").replace(/_/g, "/") +
-      "=".repeat((4 - parts[1].length % 4) % 4)
+    const payload = JSON.parse(
+      decodeBase64url(parts[1])
     );
 
-    const payload = JSON.parse(payloadString);
-
-    if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) {
+    if (
+      !payload.sub ||
+      !payload.exp ||
+      payload.exp < Math.floor(Date.now() / 1000)
+    ) {
       return null;
     }
 
@@ -133,12 +157,18 @@ function validEmail(email) {
 }
 
 function createClient(env) {
+  if (!env.HYPERDRIVE || !env.HYPERDRIVE.connectionString) {
+    throw new Error("Hyperdrive belum dikonfigurasi.");
+  }
+
   return new Client({
     connectionString: env.HYPERDRIVE.connectionString,
     ssl: { rejectUnauthorized: false }
   });
 }
 
+// AUTENTIKASI PENGGUNA
+// Error database dibedakan dari token yang benar-benar tidak valid.
 async function getAuthenticatedUser(request, env) {
   const authorization = request.headers.get("Authorization") || "";
 
@@ -151,9 +181,10 @@ async function getAuthenticatedUser(request, env) {
 
   if (!payload) return null;
 
-  const client = createClient(env);
+  let client;
 
   try {
+    client = createClient(env);
     await client.connect();
 
     const result = await client.query(
@@ -165,11 +196,34 @@ async function getAuthenticatedUser(request, env) {
 
     return result.rows[0] || null;
   } catch (error) {
-    console.error("Authentication error:", error.message);
-    return null;
+    console.error("Authentication database error:", error.message);
+
+    return {
+      _databaseError: true
+    };
   } finally {
-    await client.end().catch(() => {});
+    if (client) {
+      await client.end().catch(() => {});
+    }
   }
+}
+
+function authenticationDatabaseError(user) {
+  return user && user._databaseError === true;
+}
+
+function unauthorized(message = "Sesi berakhir. Silakan login kembali.") {
+  return json({
+    success: false,
+    message
+  }, 401);
+}
+
+function databaseUnavailable(message = "Database sedang bermasalah. Silakan coba lagi.") {
+  return json({
+    success: false,
+    message
+  }, 503);
 }
 
 export default {
@@ -201,9 +255,10 @@ export default {
 
     // TES KONEKSI DATABASE
     if (url.pathname === "/api/test-db" && request.method === "GET") {
-      const client = createClient(env);
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const result = await client.query(
@@ -217,12 +272,15 @@ export default {
         });
       } catch (error) {
         console.error("Database test error:", error.message);
+
         return json({
           success: false,
           message: "Koneksi database gagal."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
@@ -230,17 +288,20 @@ export default {
     if (url.pathname === "/api/check-tables" && request.method === "GET") {
       const authorization = request.headers.get("Authorization") || "";
 
-      if (!env.ADMIN_SECRET ||
-          authorization !== `Bearer ${env.ADMIN_SECRET}`) {
+      if (
+        !env.ADMIN_SECRET ||
+        authorization !== `Bearer ${env.ADMIN_SECRET}`
+      ) {
         return json({
           success: false,
           message: "Akses ditolak."
         }, 401);
       }
 
-      const client = createClient(env);
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const result = await client.query(
@@ -256,18 +317,23 @@ export default {
         });
       } catch (error) {
         console.error("Check tables error:", error.message);
+
         return json({
           success: false,
           message: "Gagal memeriksa tabel."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
     // PENDAFTARAN PENGGUNA
-    if (url.pathname === "/api/auth/register" &&
-        request.method === "POST") {
+    if (
+      url.pathname === "/api/auth/register" &&
+      request.method === "POST"
+    ) {
       let body;
 
       try {
@@ -304,9 +370,10 @@ export default {
         }, 400);
       }
 
-      const client = createClient(env);
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
         await client.query("BEGIN");
 
@@ -317,6 +384,7 @@ export default {
 
         if (existing.rows.length) {
           await client.query("ROLLBACK");
+
           return json({
             success: false,
             message: "Email sudah terdaftar."
@@ -336,6 +404,7 @@ export default {
 
         const user = userResult.rows[0];
 
+        // BONUS PENDAFTARAN 500 KOIN
         await client.query(
           `INSERT INTO wallets
            (user_id, coins, earned_coins, purchased_coins)
@@ -361,7 +430,10 @@ export default {
           token
         }, 201);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
+        if (client) {
+          await client.query("ROLLBACK").catch(() => {});
+        }
+
         console.error("Register error:", error.message);
 
         return json({
@@ -369,13 +441,17 @@ export default {
           message: "Pendaftaran gagal. Silakan coba lagi."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
     // LOGIN PENGGUNA
-    if (url.pathname === "/api/auth/login" &&
-        request.method === "POST") {
+    if (
+      url.pathname === "/api/auth/login" &&
+      request.method === "POST"
+    ) {
       let body;
 
       try {
@@ -397,9 +473,10 @@ export default {
         }, 400);
       }
 
-      const client = createClient(env);
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const result = await client.query(
@@ -417,6 +494,7 @@ export default {
         }
 
         const user = result.rows[0];
+
         const passwordMatch = await bcrypt.compare(
           password,
           user.password_hash
@@ -450,50 +528,132 @@ export default {
           message: "Login gagal. Silakan coba lagi."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
-    // PROFIL PENGGUNA
-    if (url.pathname === "/api/user/profile" &&
-        request.method === "GET") {
+    // PROFIL PENGGUNA LENGKAP
+    if (
+      url.pathname === "/api/user/profile" &&
+      request.method === "GET"
+    ) {
       const user = await getAuthenticatedUser(request, env);
 
-      if (!user) {
-        return json({
-          success: false,
-          message: "Sesi berakhir. Silakan login kembali."
-        }, 401);
+      if (authenticationDatabaseError(user)) {
+        return databaseUnavailable();
       }
 
-      return json({
-        success: true,
-        user
-      });
+      if (!user) {
+        return unauthorized();
+      }
+
+      let client;
+
+      try {
+        client = createClient(env);
+        await client.connect();
+
+        const result = await client.query(
+          `SELECT
+             u.id,
+             u.name,
+             u.email,
+             u.role,
+             u.referral_code,
+
+             COALESCE(w.coins, 0)::bigint AS coins,
+             COALESCE(w.earned_coins, 0)::bigint AS earned_coins,
+             COALESCE(w.purchased_coins, 0)::bigint AS purchased_coins,
+
+             CASE
+               WHEN vip.id IS NOT NULL THEN TRUE
+               ELSE FALSE
+             END AS is_vip,
+
+             vip.plan AS vip_plan,
+             vip.expires_at AS vip_expires_at,
+
+             COALESCE(r.total_referrals, 0)::int AS total_referrals,
+             COALESCE(r.qualified_referrals, 0)::int AS qualified_referrals
+
+           FROM users u
+
+           LEFT JOIN wallets w
+             ON w.user_id = u.id
+
+           LEFT JOIN LATERAL (
+             SELECT id, plan, expires_at
+             FROM vip_subscriptions
+             WHERE user_id = u.id
+               AND starts_at <= NOW()
+               AND expires_at > NOW()
+             ORDER BY expires_at DESC
+             LIMIT 1
+           ) vip ON TRUE
+
+           LEFT JOIN LATERAL (
+             SELECT
+               COUNT(*) AS total_referrals,
+               COUNT(*) FILTER (
+                 WHERE qualified_at IS NOT NULL
+               ) AS qualified_referrals
+             FROM referrals
+             WHERE inviter_id = u.id
+           ) r ON TRUE
+
+           WHERE u.id = $1`,
+          [user.id]
+        );
+
+        if (!result.rows.length) {
+          return unauthorized();
+        }
+
+        return json({
+          success: true,
+          user: result.rows[0]
+        });
+      } catch (error) {
+        console.error("Profile error:", error.message);
+
+        return databaseUnavailable(
+          "Gagal mengambil profil. Silakan coba lagi."
+        );
+      } finally {
+        if (client) {
+          await client.end().catch(() => {});
+        }
+      }
     }
 
     // STATUS HADIAH CHECK-IN HARIAN
-    if (url.pathname === "/api/checkin/status" &&
-        request.method === "GET") {
+    if (
+      url.pathname === "/api/checkin/status" &&
+      request.method === "GET"
+    ) {
       const user = await getAuthenticatedUser(request, env);
 
-      if (!user) {
-        return json({
-          success: false,
-          message: "Silakan login kembali."
-        }, 401);
+      if (authenticationDatabaseError(user)) {
+        return databaseUnavailable();
       }
 
-      const client = createClient(env);
+      if (!user) {
+        return unauthorized("Silakan login kembali.");
+      }
+
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const result = await client.query(
           `SELECT checkin_date, ad_verified
            FROM daily_checkins
            WHERE user_id = $1
-           AND checkin_date = CURRENT_DATE`,
+             AND checkin_date = CURRENT_DATE`,
           [user.id]
         );
 
@@ -512,25 +672,31 @@ export default {
           message: "Gagal mengambil status check-in."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
     // DOMPET KOIN PENGGUNA
-    if (url.pathname === "/api/user/wallet" &&
-        request.method === "GET") {
+    if (
+      url.pathname === "/api/user/wallet" &&
+      request.method === "GET"
+    ) {
       const user = await getAuthenticatedUser(request, env);
 
-      if (!user) {
-        return json({
-          success: false,
-          message: "Silakan login kembali."
-        }, 401);
+      if (authenticationDatabaseError(user)) {
+        return databaseUnavailable();
       }
 
-      const client = createClient(env);
+      if (!user) {
+        return unauthorized("Silakan login kembali.");
+      }
+
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const result = await client.query(
@@ -563,20 +729,25 @@ export default {
           message: "Gagal mengambil data dompet."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
-    // ADMIN: UPLOAD SERIAL VIDEO DAN MEMBUAT EPISODE 2 MENIT
-    if (url.pathname === "/api/admin/videos" &&
-        request.method === "POST") {
+    // ADMIN: MEMBUAT SERIAL VIDEO DAN EPISODE 2 MENIT
+    if (
+      url.pathname === "/api/admin/videos" &&
+      request.method === "POST"
+    ) {
       const user = await getAuthenticatedUser(request, env);
 
+      if (authenticationDatabaseError(user)) {
+        return databaseUnavailable();
+      }
+
       if (!user) {
-        return json({
-          success: false,
-          message: "Silakan login sebagai admin."
-        }, 401);
+        return unauthorized("Silakan login sebagai admin.");
       }
 
       if (user.role !== "admin") {
@@ -603,9 +774,12 @@ export default {
       const videoUrl = String(body.video_url || "").trim();
       const durationSeconds = Number(body.duration_seconds);
 
-      if (!title || !videoUrl ||
-          !Number.isFinite(durationSeconds) ||
-          durationSeconds <= 0) {
+      if (
+        !title ||
+        !videoUrl ||
+        !Number.isFinite(durationSeconds) ||
+        durationSeconds <= 0
+      ) {
         return json({
           success: false,
           message: "Judul, URL video, dan durasi wajib diisi."
@@ -613,9 +787,10 @@ export default {
       }
 
       const totalEpisodes = Math.ceil(durationSeconds / 120);
-      const client = createClient(env);
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
         await client.query("BEGIN");
 
@@ -629,10 +804,13 @@ export default {
 
         const series = seriesResult.rows[0];
 
-        for (let episodeNumber = 1;
-             episodeNumber <= totalEpisodes;
-             episodeNumber++) {
+        for (
+          let episodeNumber = 1;
+          episodeNumber <= totalEpisodes;
+          episodeNumber++
+        ) {
           const startSeconds = (episodeNumber - 1) * 120;
+
           const endSeconds = Math.min(
             episodeNumber * 120,
             durationSeconds
@@ -667,7 +845,10 @@ export default {
           totalEpisodes
         }, 201);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
+        if (client) {
+          await client.query("ROLLBACK").catch(() => {});
+        }
+
         console.error("Admin video upload error:", error.message);
 
         return json({
@@ -675,21 +856,30 @@ export default {
           message: "Gagal menambahkan serial video."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
     // DAFTAR SERIAL VIDEO YANG DIPUBLIKASIKAN
-    if (url.pathname === "/api/videos" &&
-        request.method === "GET") {
-      const client = createClient(env);
+    if (
+      url.pathname === "/api/videos" &&
+      request.method === "GET"
+    ) {
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const result = await client.query(
-          `SELECT s.id, s.title, s.description,
-             s.thumbnail_url, s.created_at,
+          `SELECT
+             s.id,
+             s.title,
+             s.description,
+             s.thumbnail_url,
+             s.created_at,
              COUNT(e.id)::int AS total_episodes
            FROM video_series s
            LEFT JOIN video_episodes e
@@ -712,7 +902,9 @@ export default {
           message: "Gagal mengambil daftar video."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
@@ -723,15 +915,22 @@ export default {
 
     if (videoDetailMatch && request.method === "GET") {
       const seriesId = Number(videoDetailMatch[1]);
-      const client = createClient(env);
+      let client;
 
       try {
+        client = createClient(env);
         await client.connect();
 
         const seriesResult = await client.query(
-          `SELECT id, title, description, thumbnail_url, created_at
+          `SELECT
+             id,
+             title,
+             description,
+             thumbnail_url,
+             created_at
            FROM video_series
-           WHERE id = $1 AND is_published = TRUE`,
+           WHERE id = $1
+             AND is_published = TRUE`,
           [seriesId]
         );
 
@@ -743,9 +942,17 @@ export default {
         }
 
         const episodesResult = await client.query(
-          `SELECT id, series_id, episode_number, title,
-             description, video_url, thumbnail_url,
-             duration_seconds, start_seconds, end_seconds
+          `SELECT
+             id,
+             series_id,
+             episode_number,
+             title,
+             description,
+             video_url,
+             thumbnail_url,
+             duration_seconds,
+             start_seconds,
+             end_seconds
            FROM video_episodes
            WHERE series_id = $1
              AND is_published = TRUE
@@ -766,7 +973,9 @@ export default {
           message: "Gagal mengambil detail video."
         }, 500);
       } finally {
-        await client.end().catch(() => {});
+        if (client) {
+          await client.end().catch(() => {});
+        }
       }
     }
 
