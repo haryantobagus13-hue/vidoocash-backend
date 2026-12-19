@@ -43,7 +43,7 @@ async function createToken(userId, secret) {
   const payload = {
     userId,
     iat: now,
-    exp: now + 3600
+    exp: now + (30 * 24 * 60 * 60)
   };
 
   const encoder = new TextEncoder();
