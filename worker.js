@@ -99,10 +99,7 @@ async function verifyToken(token, secret) {
     const padded = signature + "=".repeat((4 - signature.length % 4) % 4);
     const binary = atob(padded);
 
-    const bytes = Uint8Array.from(
-      binary,
-      c => c.charCodeAt(0)
-    );
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
 
     const valid = await crypto.subtle.verify(
       "HMAC",
@@ -135,6 +132,15 @@ function generateReferralCode() {
 
 function validEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function validHttpUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
 }
 
 function createClient(env) {
@@ -389,7 +395,7 @@ export default {
 
         const user = userResult.rows[0];
 
-        // Bonus pendaftaran 500 koin tetap dipertahankan.
+        // BONUS PENDAFTARAN 500 KOIN TETAP AKTIF.
         await client.query(`
           INSERT INTO wallets (
             user_id, coins, earned_coins, purchased_coins
@@ -651,7 +657,7 @@ export default {
         await client.connect();
         await client.query("BEGIN");
 
-        // Hanya satu klaim per pengguna per tanggal Jakarta.
+        // Database mencegah klaim ganda pada tanggal Jakarta yang sama.
         const claim = await client.query(`
           INSERT INTO daily_checkins (
             user_id,
@@ -679,7 +685,6 @@ export default {
           }, 409);
         }
 
-        // Tambahkan saldo dan total koin yang diperoleh.
         const wallet = await client.query(`
           INSERT INTO wallets (
             user_id,
@@ -818,28 +823,30 @@ export default {
       const videoUrl = String(body.video_url || "").trim();
       const durationSeconds = Number(body.duration_seconds);
 
+      // Durasi harus berupa bilangan bulat positif yang aman.
       if (
         !title ||
         !videoUrl ||
-        !Number.isFinite(durationSeconds) ||
+        !Number.isSafeInteger(durationSeconds) ||
         durationSeconds <= 0
       ) {
         return json({
           success: false,
-          message: "Judul, URL video, dan durasi wajib diisi."
+          message: "Judul, URL video, dan durasi bilangan bulat positif wajib diisi."
         }, 400);
       }
 
-      try {
-        const parsedUrl = new URL(videoUrl);
-
-        if (!["https:", "http:"].includes(parsedUrl.protocol)) {
-          throw new Error("URL tidak valid.");
-        }
-      } catch {
+      if (!validHttpUrl(videoUrl)) {
         return json({
           success: false,
           message: "URL video tidak valid."
+        }, 400);
+      }
+
+      if (thumbnailUrl && !validHttpUrl(thumbnailUrl)) {
+        return json({
+          success: false,
+          message: "URL thumbnail tidak valid."
         }, 400);
       }
 
@@ -862,7 +869,7 @@ export default {
         `, [
           title,
           description,
-          thumbnailUrl,
+          thumbnailUrl || null
         ]);
 
         const series = seriesResult.rows[0];
@@ -895,7 +902,7 @@ export default {
             `${title} - Episode ${number}`,
             description,
             videoUrl,
-            thumbnailUrl,
+            thumbnailUrl || null,
             endSeconds - startSeconds,
             startSeconds,
             endSeconds
