@@ -1,4 +1,5 @@
 
+
 import { Client } from "pg";
 import bcrypt from "bcryptjs";
 
@@ -392,6 +393,44 @@ async function ensureWatchHistoryTable(client) {
     ON watch_history(user_id, updated_at DESC)
   `);
 }
+
+
+/* VIDEO WATCH MISSIONS - TABLES */
+async function ensureVideoMissionTables(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS video_mission_daily (
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      mission_date DATE NOT NULL,
+      watched_seconds INTEGER NOT NULL DEFAULT 0 CHECK (watched_seconds >= 0),
+      last_heartbeat_at TIMESTAMPTZ,
+      last_episode_id BIGINT,
+      last_position_seconds NUMERIC(12,3),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, mission_date)
+    )
+  `);
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS video_mission_claims (
+      id BIGSERIAL PRIMARY KEY,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      mission_date DATE NOT NULL,
+      mission_minutes INTEGER NOT NULL CHECK (mission_minutes IN (5, 10, 15)),
+      reward_coins INTEGER NOT NULL CHECK (reward_coins IN (10, 20, 30)),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (user_id, mission_date, mission_minutes)
+    )
+  `);
+  await client.query(`
+    CREATE INDEX IF NOT EXISTS video_mission_claims_user_date_idx
+    ON video_mission_claims(user_id, mission_date)
+  `);
+}
+
+const VIDEO_MISSIONS = [
+  { minutes: 5, seconds: 300, coins: 10 },
+  { minutes: 10, seconds: 600, coins: 20 },
+  { minutes: 15, seconds: 900, coins: 30 }
+];
 
 export default {
   async fetch(request, env) {
@@ -1063,6 +1102,288 @@ export default {
         }
       }
     }
+
+
+
+    /* VIDEO WATCH MISSION STATUS */
+    if (path === "/api/user/video-missions/status" && request.method === "GET") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login kembali.");
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        await ensureVideoMissionTables(client);
+        const date = getJakartaDate();
+        const progress = await client.query(`
+          SELECT watched_seconds
+          FROM video_mission_daily
+          WHERE user_id = $1 AND mission_date = $2::date
+        `, [user.id, date]);
+        const claims = await client.query(`
+          SELECT mission_minutes, reward_coins
+          FROM video_mission_claims
+          WHERE user_id = $1 AND mission_date = $2::date
+          ORDER BY mission_minutes
+        `, [user.id, date]);
+        const watchedSeconds = Number(progress.rows[0]?.watched_seconds || 0);
+        const claimedMinutes = claims.rows.map(row => Number(row.mission_minutes));
+        const coinsClaimed = claims.rows.reduce((sum, row) => sum + Number(row.reward_coins || 0), 0);
+        return json({
+          success: true,
+          date,
+          watchedSeconds,
+          claimedMinutes,
+          claimsUsed: claimedMinutes.length,
+          coinsClaimed,
+          maxClaims: 3,
+          maxDailyCoins: 60,
+          missions: VIDEO_MISSIONS.map(m => ({
+            ...m,
+            claimed: claimedMinutes.includes(m.minutes),
+            progressSeconds: Math.min(m.seconds, watchedSeconds),
+            progressPercent: Math.min(100, Math.floor(watchedSeconds / m.seconds * 100))
+          }))
+        });
+      } catch (error) {
+        console.error("Video mission status error:", error.message);
+        return databaseUnavailable("Gagal mengambil progres misi video.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* VIDEO WATCH HEARTBEAT - CREDIT ONLY REAL FORWARD PLAYBACK */
+    if (path === "/api/user/video-missions/heartbeat" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login kembali.");
+      let body;
+      try { body = await request.json(); }
+      catch { return json({ success: false, message: "Data pemutaran tidak valid." }, 400); }
+
+      const episodeId = Number(body.episode_id);
+      const seriesId = Number(body.series_id);
+      const position = Number(body.position_seconds);
+      const playing = body.playing === true && body.visible === true;
+      if (!Number.isSafeInteger(episodeId) || episodeId <= 0 ||
+          !Number.isSafeInteger(seriesId) || seriesId <= 0 ||
+          !Number.isFinite(position) || position < 0) {
+        return json({ success: false, message: "Informasi pemutaran tidak valid." }, 400);
+      }
+
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        await ensureVideoMissionTables(client);
+
+        const episode = await client.query(`
+          SELECT e.id, e.start_seconds, e.end_seconds
+          FROM video_episodes e
+          JOIN video_series s ON s.id = e.series_id
+          WHERE e.id = $1 AND e.series_id = $2
+            AND e.is_published = TRUE AND s.is_published = TRUE
+          LIMIT 1
+        `, [episodeId, seriesId]);
+        if (!episode.rows.length) {
+          return json({ success: false, message: "Episode tidak valid atau belum dipublikasikan." }, 404);
+        }
+
+        const startSeconds = Number(episode.rows[0].start_seconds || 0);
+        const endSeconds = Number(episode.rows[0].end_seconds || 0);
+        if (position < Math.max(0, startSeconds - 2) || (endSeconds > startSeconds && position > endSeconds + 2)) {
+          return json({ success: false, message: "Posisi video tidak sesuai dengan episode." }, 400);
+        }
+
+        const date = getJakartaDate();
+        await client.query("BEGIN");
+        await client.query(`
+          INSERT INTO video_mission_daily (user_id, mission_date)
+          VALUES ($1, $2::date)
+          ON CONFLICT (user_id, mission_date) DO NOTHING
+        `, [user.id, date]);
+        const stateResult = await client.query(`
+          SELECT watched_seconds, last_heartbeat_at, last_episode_id, last_position_seconds
+          FROM video_mission_daily
+          WHERE user_id = $1 AND mission_date = $2::date
+          FOR UPDATE
+        `, [user.id, date]);
+        const old = stateResult.rows[0];
+        let credited = 0;
+
+        if (playing) {
+          const elapsed = old.last_heartbeat_at
+            ? (Date.now() - new Date(old.last_heartbeat_at).getTime()) / 1000
+            : 0;
+          const sameEpisode = Number(old.last_episode_id) === episodeId;
+          const positionDelta = sameEpisode && old.last_position_seconds !== null
+            ? position - Number(old.last_position_seconds)
+            : 0;
+
+          // First heartbeat, seek, episode change, pause, buffering, or stale timer earns no time.
+          // At most 25 seconds can be credited per heartbeat; video position must move forward.
+          if (sameEpisode && elapsed >= 5 && elapsed <= 25 &&
+              positionDelta > 0 && positionDelta <= elapsed + 2) {
+            credited = Math.floor(Math.min(elapsed, positionDelta));
+          }
+
+          await client.query(`
+            UPDATE video_mission_daily
+            SET watched_seconds = watched_seconds + $3,
+                last_heartbeat_at = NOW(),
+                last_episode_id = $4,
+                last_position_seconds = $5,
+                updated_at = NOW()
+            WHERE user_id = $1 AND mission_date = $2::date
+          `, [user.id, date, credited, episodeId, position]);
+        } else {
+          await client.query(`
+            UPDATE video_mission_daily
+            SET last_heartbeat_at = NULL,
+                last_episode_id = NULL,
+                last_position_seconds = NULL,
+                updated_at = NOW()
+            WHERE user_id = $1 AND mission_date = $2::date
+          `, [user.id, date]);
+        }
+
+        await client.query("COMMIT");
+        return json({
+          success: true,
+          creditedSeconds: credited,
+          watchedSeconds: Number(old.watched_seconds || 0) + credited
+        });
+      } catch (error) {
+        if (client) await client.query("ROLLBACK").catch(() => {});
+        console.error("Video mission heartbeat error:", error.message);
+        return databaseUnavailable("Gagal menyimpan progres misi video.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* CLAIM VIDEO WATCH MISSION */
+    if (path === "/api/user/video-missions/claim" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login kembali.");
+      let body;
+      try { body = await request.json(); }
+      catch { return json({ success: false, message: "Data klaim tidak valid." }, 400); }
+
+      const minutes = Number(body.minutes);
+      const mission = VIDEO_MISSIONS.find(item => item.minutes === minutes);
+      if (!mission) return json({ success: false, message: "Pilihan misi tidak valid." }, 400);
+
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        await ensureVideoMissionTables(client);
+        const date = getJakartaDate();
+        await client.query("BEGIN");
+        await client.query(`
+          INSERT INTO video_mission_daily (user_id, mission_date)
+          VALUES ($1, $2::date)
+          ON CONFLICT (user_id, mission_date) DO NOTHING
+        `, [user.id, date]);
+        const progress = await client.query(`
+          SELECT watched_seconds
+          FROM video_mission_daily
+          WHERE user_id = $1 AND mission_date = $2::date
+          FOR UPDATE
+        `, [user.id, date]);
+        const watchedSeconds = Number(progress.rows[0]?.watched_seconds || 0);
+        if (watchedSeconds < mission.seconds) {
+          await client.query("ROLLBACK");
+          return json({ success: false, message: `Kamu perlu menonton ${minutes} menit terlebih dahulu.` }, 400);
+        }
+
+        const claims = await client.query(`
+          SELECT COUNT(*)::int AS total,
+                 COALESCE(SUM(reward_coins), 0)::int AS coins
+          FROM video_mission_claims
+          WHERE user_id = $1 AND mission_date = $2::date
+        `, [user.id, date]);
+        const claimsUsed = Number(claims.rows[0]?.total || 0);
+        const coinsClaimed = Number(claims.rows[0]?.coins || 0);
+        if (claimsUsed >= 3 || coinsClaimed + mission.coins > 60) {
+          await client.query("ROLLBACK");
+          return json({ success: false, message: "Batas 3 klaim atau 60 koin misi harian sudah tercapai." }, 409);
+        }
+
+        const referenceId = `video-mission-${user.id}-${date}-${minutes}`;
+        const inserted = await client.query(`
+          INSERT INTO video_mission_claims
+            (user_id, mission_date, mission_minutes, reward_coins)
+          VALUES ($1, $2::date, $3, $4)
+          ON CONFLICT (user_id, mission_date, mission_minutes) DO NOTHING
+          RETURNING id
+        `, [user.id, date, minutes, mission.coins]);
+        if (!inserted.rows.length) {
+          await client.query("ROLLBACK");
+          return json({ success: false, message: "Misi ini sudah pernah diklaim hari ini." }, 409);
+        }
+
+        const wallet = await client.query(`
+          UPDATE wallets
+          SET coins = coins + $2,
+              earned_coins = earned_coins + $2,
+              updated_at = NOW()
+          WHERE user_id = $1
+          RETURNING coins
+        `, [user.id, mission.coins]);
+        if (!wallet.rows.length) throw new Error("Wallet pengguna tidak ditemukan.");
+
+        await client.query(`
+          INSERT INTO coin_transactions
+            (user_id, coin_type, amount, description, reference_id)
+          VALUES ($1, 'earned', $2, $3, $4)
+        `, [user.id, mission.coins, `Misi menonton video ${minutes} menit`, referenceId]);
+
+        await client.query("COMMIT");
+        return json({
+          success: true,
+          message: `Misi ${minutes} menit berhasil diklaim: +${mission.coins} koin.`,
+          rewardCoins: mission.coins,
+          wallet: wallet.rows[0]
+        });
+      } catch (error) {
+        if (client) await client.query("ROLLBACK").catch(() => {});
+        console.error("Video mission claim error:", error.message);
+        return databaseUnavailable("Klaim misi gagal. Silakan coba lagi.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* WALLET TRANSACTION HISTORY */
+    if (path === "/api/user/transactions" && request.method === "GET") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login kembali.");
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        const result = await client.query(`
+          SELECT id, coin_type, amount, description, reference_id, created_at
+          FROM coin_transactions
+          WHERE user_id = $1
+          ORDER BY created_at DESC, id DESC
+          LIMIT 100
+        `, [user.id]);
+        return json({ success: true, transactions: result.rows });
+      } catch (error) {
+        console.error("Transaction history error:", error.message);
+        return databaseUnavailable("Gagal mengambil riwayat transaksi.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
 
     /* ADMIN PUBLISH - AI KATEGORI OTOMATIS */
 
