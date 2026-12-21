@@ -26,6 +26,7 @@ const VIDEO_CATEGORIES = [
 
 const DAILY_CHECKIN_REWARD = 20;
 const REGISTRATION_BONUS = 500;
+const REFERRAL_REWARD = 200;
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -727,17 +728,50 @@ export default {
           `register-${user.id}`
         ]);
 
+        let referralRewardPaid = false;
         if (referrer && referrer.id !== user.id) {
-          await client.query(`
+          // Tandai referral berhasil pada saat akun baru berhasil dibuat.
+          const referralRecord = await client.query(`
             INSERT INTO referrals
               (referrer_id, referred_user_id, referral_code, status)
-            VALUES ($1, $2, $3, 'pending')
+            VALUES ($1, $2, $3, 'qualified')
             ON CONFLICT DO NOTHING
+            RETURNING id
           `, [
             referrer.id,
             user.id,
             enteredReferralCode
           ]);
+
+          // Referensi unik mencegah hadiah referral dibayarkan dua kali.
+          if (referralRecord.rows.length) {
+            const referralTransaction = await client.query(`
+              INSERT INTO coin_transactions
+                (user_id, coin_type, amount, description, reference_id)
+              VALUES ($1, 'earned', $2, $3, $4)
+              ON CONFLICT (reference_id) DO NOTHING
+              RETURNING id
+            `, [
+              referrer.id,
+              REFERRAL_REWARD,
+              `Bonus referral dari pendaftaran ${user.name}`,
+              `referral-${user.id}`
+            ]);
+
+            if (referralTransaction.rows.length) {
+              await client.query(`
+                INSERT INTO wallets
+                  (user_id, coins, earned_coins, purchased_coins)
+                VALUES ($1, $2, $2, 0)
+                ON CONFLICT (user_id)
+                DO UPDATE SET
+                  coins = wallets.coins + EXCLUDED.coins,
+                  earned_coins = wallets.earned_coins + EXCLUDED.earned_coins,
+                  updated_at = NOW()
+              `, [referrer.id, REFERRAL_REWARD]);
+              referralRewardPaid = true;
+            }
+          }
         }
 
         await client.query("COMMIT");
@@ -753,7 +787,8 @@ export default {
           user,
           token,
           registrationBonus: REGISTRATION_BONUS,
-          referralUsed: !!referrer
+          referralUsed: !!referrer,
+          referralRewardCoins: referralRewardPaid ? REFERRAL_REWARD : 0
         }, 201);
       } catch (error) {
         if (client) {
