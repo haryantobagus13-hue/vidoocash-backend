@@ -304,7 +304,13 @@ async function okruApiCall(env, method, params = {}) {
     method,
     access_token: accessToken
   };
-  const signatureSource = Object.keys(values).sort().map(key => key + "=" + values[key]).join("") + secretKey;
+  // OK.ru signature: sort request parameters except access_token/sig,
+  // concatenate key=value pairs, append MD5(access_token + application_secret_key).
+  const signatureSource = Object.keys(values)
+    .filter(key => key !== "access_token" && key !== "sig")
+    .sort()
+    .map(key => key + "=" + values[key])
+    .join("") + secretKey;
   values.sig = okMd5(signatureSource);
   const response = await fetch("https://api.ok.ru/fb.do", {
     method: "POST",
