@@ -1638,8 +1638,9 @@ export default {
       const rawUrl = String(body.video_url || "").trim();
       const title = String(body.title || "").trim().slice(0, 180);
       const description = String(body.description || "").trim().slice(0, 3000);
-      const thumbnailUrl = String(body.thumbnail_url || "").trim().slice(0, 2000);
+      const thumbnailUrl = String(body.thumbnail_data_url || body.thumbnail_url || "").trim();
       const category = String(body.category || "Lainnya").trim();
+      const durationSeconds = Number(body.duration_seconds || 0);
       let videoId = "";
 
       try {
@@ -1656,7 +1657,8 @@ export default {
 
       if (!title) return json({ success: false, message: "Judul video wajib diisi." }, 400);
       if (!VIDEO_CATEGORIES.includes(category)) return json({ success: false, message: "Kategori video tidak valid." }, 400);
-      if (thumbnailUrl && !/^https:\/\//i.test(thumbnailUrl)) return json({ success: false, message: "Thumbnail harus menggunakan URL HTTPS." }, 400);
+      if (thumbnailUrl && !(/^https:\/\//i.test(thumbnailUrl) || (/^data:image\/webp;base64,[A-Za-z0-9+/=]+$/.test(thumbnailUrl) && thumbnailUrl.length <= 500000))) return json({ success: false, message: "Thumbnail harus berupa URL HTTPS atau gambar WEBP dari galeri (maksimal 350 KB)." }, 400);
+      if (!Number.isFinite(durationSeconds) || durationSeconds < 0 || durationSeconds > 86400) return json({ success: false, message: "Durasi video tidak valid." }, 400);
 
       const embedUrl = "https://ok.ru/videoembed/" + videoId;
       let client;
@@ -1690,14 +1692,14 @@ export default {
           INSERT INTO video_episodes
             (series_id, episode_number, title, description, video_url,
              thumbnail_url, duration_seconds, is_published)
-          VALUES ($1, 1, $2, $3, $4, $5, 0, TRUE)
+          VALUES ($1, 1, $2, $3, $4, $5, $6, TRUE)
           RETURNING id, episode_number
-        `, [series.rows[0].id, title, description || null, embedUrl, thumbnailUrl || null]);
+        `, [series.rows[0].id, title, description || null, embedUrl, thumbnailUrl || null, Math.ceil(durationSeconds)]);
 
         await client.query("COMMIT");
         return json({
           success: true,
-          message: "Video OK.ru berhasil ditambahkan ke katalog. Misi koin dan pelacakan durasi tidak diaktifkan untuk iframe.",
+          message: "Video OK.ru berhasil ditambahkan ke katalog beserta kategori dan thumbnail. OK.ru iframe saat ini hanya didaftarkan sebagai satu episode karena kontrol potong/seek episode tidak tersedia.",
           video: { ...series.rows[0], episodeId: Number(episode.rows[0].id), episodeNumber: 1, videoUrl: embedUrl }
         }, 201);
       } catch (error) {
@@ -1759,7 +1761,7 @@ export default {
             )
             AND (
               $3 = ''
-              OR s.category = $3
+              OR LOWER(TRIM(COALESCE(s.category, ''))) = LOWER(TRIM($3))
             )
           GROUP BY s.id
           ORDER BY s.created_at DESC
