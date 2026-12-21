@@ -1474,58 +1474,6 @@ export default {
     }
 
 
-    /* ADMIN DIRECT DEVICE UPLOAD TO CLOUDFLARE R2 */
-    if (path === "/api/admin/videos/upload-file" && request.method === "POST") {
-      const user = await getAuthenticatedUser(request, env);
-      if (authenticationDatabaseError(user)) return databaseUnavailable();
-      if (!user) return unauthorized("Silakan login sebagai admin.");
-      if (user.role !== "admin") {
-        return json({ success: false, message: "Hanya admin yang boleh mengunggah video." }, 403);
-      }
-      if (!env.VIDEO_BUCKET || !env.VIDEO_PUBLIC_BASE_URL) {
-        return json({
-          success: false,
-          message: "Penyimpanan R2 belum dikonfigurasi. Admin perlu menghubungkan binding VIDEO_BUCKET dan VIDEO_PUBLIC_BASE_URL di Cloudflare."
-        }, 503);
-      }
-      const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
-      const allowedTypes = ["video/mp4", "video/webm"];
-      if (!allowedTypes.includes(contentType)) {
-        return json({ success: false, message: "Format upload harus MP4 atau WebM." }, 415);
-      }
-      const contentLength = Number(request.headers.get("Content-Length") || 0);
-      const maxBytes = 95 * 1024 * 1024;
-      if (!Number.isFinite(contentLength) || contentLength <= 0 || contentLength > maxBytes) {
-        return json({ success: false, message: "Ukuran file tidak valid atau melebihi batas upload Worker 95 MB." }, 413);
-      }
-      if (!request.body) return json({ success: false, message: "File video kosong." }, 400);
-
-      const extension = contentType === "video/webm" ? "webm" : "mp4";
-      const key = "source-videos/" + crypto.randomUUID() + "." + extension;
-      try {
-        await env.VIDEO_BUCKET.put(key, request.body, {
-          httpMetadata: {
-            contentType,
-            cacheControl: "public, max-age=31536000, immutable"
-          },
-          customMetadata: {
-            uploadedBy: user.id,
-            uploadedAt: new Date().toISOString()
-          }
-        });
-        const base = String(env.VIDEO_PUBLIC_BASE_URL).replace(/\/+$/, "");
-        return json({
-          success: true,
-          key,
-          videoUrl: base + "/" + key,
-          message: "Video berhasil diunggah ke Cloudflare R2."
-        }, 201);
-      } catch (error) {
-        console.error("R2 video upload error:", error.message);
-        return json({ success: false, message: "Upload ke R2 gagal. Periksa binding dan izin bucket." }, 500);
-      }
-    }
-
     /* ADMIN PUBLISH - AI KATEGORI OTOMATIS */
 
     if (
