@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization"
 };
 
@@ -1711,6 +1711,189 @@ export default {
       }
     }
 
+
+    /* ADMIN - BUAT JUDUL FILM / SERIAL */
+    if (path === "/api/admin/videos/create" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Data film tidak valid." }, 400); }
+      const title = String(body.title || "").trim().slice(0, 180);
+      const description = String(body.description || "").trim().slice(0, 3000);
+      const category = String(body.category || "Lainnya").trim();
+      const thumbnail = String(body.thumbnail_data_url || body.thumbnail_url || "").trim();
+      const planned = Number(body.planned_episode_count || 1);
+      if (!title) return json({ success: false, message: "Judul film wajib diisi." }, 400);
+      if (!VIDEO_CATEGORIES.includes(category)) return json({ success: false, message: "Kategori film tidak valid." }, 400);
+      if (!Number.isInteger(planned) || planned < 1 || planned > 500) return json({ success: false, message: "Jumlah episode harus 1 sampai 500." }, 400);
+      if (thumbnail && !(/^https:\/\//i.test(thumbnail) || (/^data:image\/webp;base64,[A-Za-z0-9+/=]+$/.test(thumbnail) && thumbnail.length <= 500000))) return json({ success: false, message: "Thumbnail harus URL HTTPS atau WEBP galeri maksimal 350 KB." }, 400);
+      let client;
+      try {
+        client = createClient(env); await client.connect();
+        await ensureVideoCategoryColumn(client);
+        const result = await client.query(`
+          INSERT INTO video_series (title, description, thumbnail_url, is_published, category, planned_episode_count, status)
+          VALUES ($1, $2, $3, TRUE, $4, $5, 'ongoing')
+          RETURNING id, title, category, planned_episode_count, status
+        `, [title, description || null, thumbnail || null, category, planned]);
+        return json({ success: true, message: "Judul film berhasil dibuat. Sekarang admin dapat menambahkan episode satu per satu.", video: result.rows[0] }, 201);
+      } catch (error) {
+        console.error("Admin create series error:", error.message);
+        return databaseUnavailable("Gagal membuat judul film. Pastikan migrasi status film sudah dijalankan.");
+      } finally { if (client) await client.end().catch(() => {}); }
+    }
+
+    /* ADMIN - TAMBAH EPISODE KE JUDUL FILM YANG SAMA */
+    const adminEpisodeMatch = path.match(/^\/api\/admin\/videos\/(\d+)\/episodes$/);
+    if (adminEpisodeMatch && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      const seriesId = Number(adminEpisodeMatch[1]);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Data episode tidak valid." }, 400); }
+      const rawUrl = String(body.video_url || "").trim();
+      let videoId = "";
+      try {
+        const parsed = new URL(rawUrl);
+        const validHost = parsed.protocol === "https:" && ["ok.ru", "www.ok.ru"].includes(parsed.hostname.toLowerCase()) && !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
+        const match = parsed.pathname.match(/^\/(?:video|videoembed)\/(\d{5,30})\/?$/);
+        if (!validHost || !match) throw new Error("Gunakan tautan resmi https://ok.ru/video/ID atau https://ok.ru/videoembed/ID.");
+        videoId = match[1];
+      } catch (error) { return json({ success: false, message: error.message || "Tautan OK.ru tidak valid." }, 400); }
+      const duration = Number(body.duration_seconds || 0);
+      if (!Number.isFinite(duration) || duration < 0 || duration > 86400) return json({ success: false, message: "Durasi episode tidak valid." }, 400);
+      const embedUrl = "https://ok.ru/videoembed/" + videoId;
+      let client;
+      try {
+        client = createClient(env); await client.connect();
+        await client.query("BEGIN");
+        const series = await client.query("SELECT id, title, description, thumbnail_url, planned_episode_count FROM video_series WHERE id=$1 AND is_published=TRUE FOR UPDATE", [seriesId]);
+        if (!series.rows.length) { await client.query("ROLLBACK"); return json({ success: false, message: "Judul film tidak ditemukan." }, 404); }
+        const duplicate = await client.query("SELECT id FROM video_episodes WHERE video_url=$1 LIMIT 1", [embedUrl]);
+        if (duplicate.rows.length) { await client.query("ROLLBACK"); return json({ success: false, message: "Video OK.ru ini sudah terdaftar sebagai episode." }, 409); }
+        const planned = Number(series.rows[0].planned_episode_count) || 1;
+        const existing = await client.query("SELECT episode_number FROM video_episodes WHERE series_id=$1 AND is_published=TRUE ORDER BY episode_number", [seriesId]);
+        const used = new Set(existing.rows.map(row => Number(row.episode_number)));
+        let episodeNumber = 1; while (used.has(episodeNumber) && episodeNumber <= planned) episodeNumber++;
+        if (episodeNumber > planned) { await client.query("ROLLBACK"); return json({ success: false, message: "Semua slot episode yang direncanakan sudah terisi. Ubah jumlah episode rencana terlebih dahulu." }, 409); }
+        const episodeTitle = String(body.title || ("Episode " + episodeNumber)).trim().slice(0, 180);
+        const episode = await client.query(`
+          INSERT INTO video_episodes (series_id, episode_number, title, description, video_url, thumbnail_url, duration_seconds, is_published)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE) RETURNING id, episode_number
+        `, [seriesId, episodeNumber, episodeTitle, series.rows[0].description, embedUrl, series.rows[0].thumbnail_url, Math.ceil(duration)]);
+        await client.query("UPDATE video_series SET status='ongoing' WHERE id=$1", [seriesId]);
+        await client.query("COMMIT");
+        return json({ success: true, message: "Episode berhasil ditambahkan ke judul film yang sama.", episode: { id: Number(episode.rows[0].id), episode_number: episodeNumber }, video: { id: seriesId, title: series.rows[0].title } }, 201);
+      } catch (error) {
+        if (client) await client.query("ROLLBACK").catch(() => {});
+        console.error("Admin add episode error:", error.message);
+        return databaseUnavailable("Gagal menambahkan episode. Pastikan migrasi status film sudah dijalankan.");
+      } finally { if (client) await client.end().catch(() => {}); }
+    }
+
+    /* ADMIN - UBAH STATUS ONGOING / COMPLETED */
+    const adminStatusMatch = path.match(/^\/api\/admin\/videos\/(\d+)\/status$/);
+    if (adminStatusMatch && request.method === "PATCH") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      const seriesId = Number(adminStatusMatch[1]);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Status tidak valid." }, 400); }
+      const status = String(body.status || "").toLowerCase();
+      if (!["ongoing", "completed"].includes(status)) return json({ success: false, message: "Status harus ongoing atau completed." }, 400);
+      let client;
+      try {
+        client = createClient(env); await client.connect();
+        if (status === "completed") {
+          const check = await client.query(`
+            SELECT s.planned_episode_count, COUNT(e.id)::int AS uploaded_count,
+                   COUNT(DISTINCT e.episode_number)::int AS unique_count,
+                   COALESCE(MIN(e.episode_number),0)::int AS min_episode,
+                   COALESCE(MAX(e.episode_number),0)::int AS max_episode
+            FROM video_series s LEFT JOIN video_episodes e ON e.series_id=s.id AND e.is_published=TRUE
+            WHERE s.id=$1 AND s.is_published=TRUE GROUP BY s.id
+          `, [seriesId]);
+          if (!check.rows.length) return json({ success: false, message: "Judul film tidak ditemukan." }, 404);
+          const c = check.rows[0], planned = Number(c.planned_episode_count) || 1, count = Number(c.uploaded_count);
+          if (count !== planned || Number(c.unique_count) !== planned || Number(c.min_episode) !== 1 || Number(c.max_episode) !== planned) {
+            return json({ success: false, message: "Belum bisa Completed. Pastikan semua episode 1 sampai " + planned + " sudah diunggah." }, 409);
+          }
+        }
+        const result = await client.query("UPDATE video_series SET status=$1 WHERE id=$2 AND is_published=TRUE RETURNING id,title,status,planned_episode_count", [status, seriesId]);
+        if (!result.rows.length) return json({ success: false, message: "Judul film tidak ditemukan." }, 404);
+        return json({ success: true, message: status === "completed" ? "Film ditandai COMPLETED." : "Film dikembalikan ke ONGOING.", video: result.rows[0] });
+      } catch (error) {
+        console.error("Admin status update error:", error.message);
+        return databaseUnavailable("Gagal mengubah status film. Pastikan migrasi status film sudah dijalankan.");
+      } finally { if (client) await client.end().catch(() => {}); }
+    }
+
+    /* ADMIN - DAFTAR VIDEO KATALOG */
+    if (path === "/api/admin/videos" && request.method === "GET") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        await ensureVideoCategoryColumn(client);
+        const result = await client.query(`
+          SELECT s.id, s.title, s.category, s.thumbnail_url, s.created_at,
+                 s.status, s.planned_episode_count,
+                 COUNT(e.id)::int AS total_episodes
+          FROM video_series s
+          LEFT JOIN video_episodes e ON e.series_id = s.id AND e.is_published = TRUE
+          WHERE s.is_published = TRUE
+          GROUP BY s.id
+          ORDER BY s.created_at DESC
+          LIMIT 200
+        `);
+        return json({ success: true, videos: result.rows });
+      } catch (error) {
+        console.error("Admin video list error:", error.message);
+        return databaseUnavailable("Gagal mengambil daftar video katalog.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* ADMIN - HAPUS VIDEO DARI KATALOG (SOFT DELETE, FILE OK.RU TETAP ADA) */
+    const adminVideoDeleteMatch = path.match(/^\/api\/admin\/videos\/(\d+)$/);
+    if (adminVideoDeleteMatch && request.method === "DELETE") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      const seriesId = Number(adminVideoDeleteMatch[1]);
+      if (!Number.isSafeInteger(seriesId) || seriesId <= 0) return json({ success: false, message: "ID video tidak valid." }, 400);
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        const result = await client.query(`
+          UPDATE video_series
+          SET is_published = FALSE
+          WHERE id = $1 AND is_published = TRUE
+          RETURNING id, title
+        `, [seriesId]);
+        if (!result.rows.length) return json({ success: false, message: "Video tidak ditemukan atau sudah dihapus dari katalog." }, 404);
+        return json({ success: true, message: "Video berhasil dihapus dari katalog VidooCash. Video asli di OK.ru tetap tersimpan.", video: result.rows[0] });
+      } catch (error) {
+        console.error("Admin video delete error:", error.message);
+        return databaseUnavailable("Gagal menghapus video dari katalog.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
     /* ADMIN VIDEO PUBLISH DISABLED:
        OK.ru iframe playback has not yet been proven compatible with
        logical 120-second segments and verifiable playback events.
@@ -1748,6 +1931,8 @@ export default {
             s.thumbnail_url,
             s.created_at,
             s.category,
+            s.status,
+            s.planned_episode_count,
             COUNT(e.id)::int AS total_episodes
           FROM video_series s
           LEFT JOIN video_episodes e
@@ -2104,7 +2289,9 @@ export default {
             description,
             thumbnail_url,
             created_at,
-            category
+            category,
+            status,
+            planned_episode_count
           FROM video_series
           WHERE id = $1
             AND is_published = TRUE
