@@ -733,14 +733,14 @@ export default {
           // Tandai referral berhasil pada saat akun baru berhasil dibuat.
           const referralRecord = await client.query(`
             INSERT INTO referrals
-              (referrer_id, referred_user_id, referral_code, status)
-            VALUES ($1, $2, $3, 'qualified')
-            ON CONFLICT DO NOTHING
+              (inviter_id, invitee_id, status, reward_coins, qualified_at)
+            VALUES ($1, $2, 'qualified', $3, NOW())
+            ON CONFLICT (invitee_id) DO NOTHING
             RETURNING id
           `, [
             referrer.id,
             user.id,
-            enteredReferralCode
+            REFERRAL_REWARD
           ]);
 
           // Referensi unik mencegah hadiah referral dibayarkan dua kali.
@@ -960,7 +960,7 @@ export default {
                 WHERE status = 'qualified'
               ) AS qualified_referrals
             FROM referrals
-            WHERE referrer_id = u.id
+            WHERE inviter_id = u.id
           ) r ON TRUE
 
           WHERE u.id = $1
