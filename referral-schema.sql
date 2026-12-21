@@ -40,3 +40,29 @@ CREATE TABLE IF NOT EXISTS referrals (
 
 CREATE INDEX IF NOT EXISTS idx_referrals_inviter
   ON referrals(inviter_id);
+
+DO $$
+DECLARE
+  inviter_type TEXT;
+  invitee_type TEXT;
+BEGIN
+  SELECT data_type INTO inviter_type
+  FROM information_schema.columns
+  WHERE table_schema = current_schema()
+    AND table_name = 'referrals'
+    AND column_name = 'inviter_id';
+
+  SELECT data_type INTO invitee_type
+  FROM information_schema.columns
+  WHERE table_schema = current_schema()
+    AND table_name = 'referrals'
+    AND column_name = 'invitee_id';
+
+  IF inviter_type IS DISTINCT FROM 'uuid'
+     OR invitee_type IS DISTINCT FROM 'uuid' THEN
+    RAISE EXCEPTION
+      'VidooCash referral schema mismatch: referrals.inviter_id and invitee_id must both be UUID (found %, %). Stop and review legacy data before migrating.',
+      COALESCE(inviter_type, 'missing'),
+      COALESCE(invitee_type, 'missing');
+  END IF;
+END $$;
