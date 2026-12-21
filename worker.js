@@ -1930,7 +1930,7 @@ export default {
             s.description,
             s.thumbnail_url,
             s.created_at,
-            s.category,
+            COALESCE(NULLIF(TRIM(s.category), ''), 'Lainnya') AS category,
             s.status,
             s.planned_episode_count,
             COUNT(e.id)::int AS total_episodes
@@ -1943,10 +1943,20 @@ export default {
               $1 = ''
               OR s.title ILIKE $2
               OR COALESCE(s.description, '') ILIKE $2
+              OR EXISTS (
+                SELECT 1
+                FROM video_episodes search_episode
+                WHERE search_episode.series_id = s.id
+                  AND search_episode.is_published = TRUE
+                  AND (
+                    COALESCE(search_episode.title, '') ILIKE $2
+                    OR COALESCE(search_episode.description, '') ILIKE $2
+                  )
+              )
             )
             AND (
               $3 = ''
-              OR LOWER(TRIM(COALESCE(s.category, ''))) = LOWER(TRIM($3))
+              OR LOWER(COALESCE(NULLIF(TRIM(s.category), ''), 'Lainnya')) = LOWER(TRIM($3))
             )
           GROUP BY s.id
           ORDER BY s.created_at DESC
@@ -2126,8 +2136,7 @@ export default {
           LEFT JOIN video_episodes e
             ON e.id = h.episode_id
           WHERE h.user_id = $1
-            AND s.is_published = TRUE
-          ORDER BY h.updated_at DESC
+           ORDER BY h.updated_at DESC
         `, [user.id]);
 
         return json({
@@ -2291,10 +2300,10 @@ export default {
             created_at,
             category,
             status,
-            planned_episode_count
+            planned_episode_count,
+            is_published
           FROM video_series
           WHERE id = $1
-            AND is_published = TRUE
         `, [seriesId]);
 
         if (!seriesResult.rows.length) {
@@ -2304,23 +2313,56 @@ export default {
           }, 404);
         }
 
+        const series = seriesResult.rows[0];
+        let historyUser = null;
+        const authorization = request.headers.get("Authorization") || "";
+        if (authorization.startsWith("Bearer ")) {
+          historyUser = await getAuthenticatedUser(request, env);
+          if (authenticationDatabaseError(historyUser)) return databaseUnavailable();
+        }
+
+        if (!series.is_published) {
+          if (!historyUser) return unauthorized("Login diperlukan untuk membuka riwayat tontonan.");
+          await ensureWatchHistoryTable(client);
+          const historyAccess = await client.query(`
+            SELECT episode_id
+            FROM watch_history
+            WHERE user_id = $1 AND series_id = $2 AND episode_id IS NOT NULL
+            ORDER BY updated_at DESC
+            LIMIT 1
+          `, [historyUser.id, seriesId]);
+          if (!historyAccess.rows.length) {
+            return json({ success: false, message: "Video ini sudah tidak tersedia di katalog." }, 404);
+          }
+        }
+
         const episodesResult = await client.query(`
           SELECT
-            id,
-            series_id,
-            episode_number,
-            title,
-            description,
-            video_url,
-            thumbnail_url,
-            duration_seconds,
-            start_seconds,
-            end_seconds
-          FROM video_episodes
-          WHERE series_id = $1
-            AND is_published = TRUE
-          ORDER BY episode_number ASC
-        `, [seriesId]);
+            e.id,
+            e.series_id,
+            e.episode_number,
+            e.title,
+            e.description,
+            e.video_url,
+            e.thumbnail_url,
+            e.duration_seconds,
+            e.start_seconds,
+            e.end_seconds
+          FROM video_episodes e
+          WHERE e.series_id = $1
+            AND (
+              e.is_published = TRUE
+              OR (
+                $2::uuid IS NOT NULL
+                AND e.id IN (
+                  SELECT h.episode_id
+                  FROM watch_history h
+                  WHERE h.user_id = $2 AND h.series_id = $1
+                )
+              )
+            )
+          ORDER BY e.episode_number ASC
+        `, [seriesId, historyUser?.id || null]);
 
         return json({
           success: true,
