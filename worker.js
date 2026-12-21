@@ -1265,7 +1265,7 @@ export default {
         await client.connect();
         await ensureVideoMissionTables(client);
         const episodeResult = await client.query(`
-          SELECT e.id, e.series_id, e.duration_seconds, e.start_seconds, e.end_seconds
+          SELECT e.id, e.series_id, e.video_url, e.duration_seconds, e.start_seconds, e.end_seconds
           FROM video_episodes e
           JOIN video_series s ON s.id = e.series_id
           WHERE e.id = $1 AND e.series_id = $2
@@ -1277,6 +1277,9 @@ export default {
         }
 
         const episode = episodeResult.rows[0];
+        if (/^https:\/\/ok\.ru\/videoembed\/\d{5,30}\/?$/.test(String(episode.video_url || ""))) {
+          return json({ success: false, message: "Misi koin belum tersedia untuk video OK.ru iframe." }, 403);
+        }
         const duration = Math.max(1, Number(episode.duration_seconds || 0));
         const start = Number(episode.start_seconds || 0);
         const end = Number(episode.end_seconds || (start + duration));
