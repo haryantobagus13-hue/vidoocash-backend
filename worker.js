@@ -25,8 +25,8 @@ const VIDEO_CATEGORIES = [
 ];
 
 const DAILY_CHECKIN_REWARD = 20;
-// Bonus pendaftaran ditunda; pengguna baru mulai dari 0 koin.
-const REGISTRATION_BONUS = 0;
+// Bonus pendaftaran aktif: 500 koin untuk setiap akun baru yang berhasil dibuat.
+const REGISTRATION_BONUS = 500;
 const REFERRAL_REWARD = 200;
 
 function json(data, status = 200) {
