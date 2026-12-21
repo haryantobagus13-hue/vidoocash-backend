@@ -1864,36 +1864,8 @@ export default {
       }
     }
 
-    /* ADMIN - PULIHKAN / SEMBUNYIKAN SERIAL DARI KATALOG */
-    const adminVisibilityMatch = path.match(/^\/api\/admin\/videos\/(\d+)\/visibility$/);
-    if (adminVisibilityMatch && request.method === "PATCH") {
-      const user = await getAuthenticatedUser(request, env);
-      if (authenticationDatabaseError(user)) return databaseUnavailable();
-      if (!user) return unauthorized("Silakan login sebagai admin.");
-      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
-      let body;
-      try { body = await request.json(); } catch { return json({ success: false, message: "Status katalog tidak valid." }, 400); }
-      if (typeof body.is_published !== "boolean") return json({ success: false, message: "is_published harus true atau false." }, 400);
-      let client;
-      try {
-        client = createClient(env);
-        await client.connect();
-        const result = await client.query(
-          "UPDATE video_series SET is_published = $1 WHERE id = $2 RETURNING id, title, is_published",
-          [body.is_published, Number(adminVisibilityMatch[1])]
-        );
-        if (!result.rows.length) return json({ success: false, message: "Judul film tidak ditemukan." }, 404);
-        return json({ success: true, message: body.is_published ? "Video berhasil dipulihkan ke katalog." : "Video disembunyikan dari katalog.", video: result.rows[0] });
-      } catch (error) {
-        console.error("Admin video visibility error:", error.message);
-        return databaseUnavailable("Gagal mengubah visibilitas video.");
-      } finally {
-        if (client) await client.end().catch(() => {});
-      }
-    }
-
-    /* ADMIN - HAPUS VIDEO DARI KATALOG (SOFT DELETE, FILE OK.RU TETAP ADA) */
-    const adminVideoDeleteMatch = path.match(/^\/api\/admin\/videos\/(\d+)$/);
+    /* ADMIN - HAPUS PERMANEN FILM DARI VIDOOCASH, TERMASUK RIWAYAT */
+    const adminVideoDeleteMatch = path.match(/^\\/api\\/admin\\/videos\\/(\\d+)$/);
     if (adminVideoDeleteMatch && request.method === "DELETE") {
       const user = await getAuthenticatedUser(request, env);
       if (authenticationDatabaseError(user)) return databaseUnavailable();
@@ -1905,17 +1877,22 @@ export default {
       try {
         client = createClient(env);
         await client.connect();
-        const result = await client.query(`
-          UPDATE video_series
-          SET is_published = FALSE
-          WHERE id = $1 AND is_published = TRUE
-          RETURNING id, title
-        `, [seriesId]);
-        if (!result.rows.length) return json({ success: false, message: "Video tidak ditemukan atau sudah dihapus dari katalog." }, 404);
-        return json({ success: true, message: "Video berhasil dihapus dari katalog VidooCash. Video asli di OK.ru tetap tersimpan.", video: result.rows[0] });
+        await ensureWatchHistoryTable(client);
+        await client.query("BEGIN");
+        const found = await client.query("SELECT id, title FROM video_series WHERE id = $1 FOR UPDATE", [seriesId]);
+        if (!found.rows.length) {
+          await client.query("ROLLBACK");
+          return json({ success: false, message: "Video tidak ditemukan." }, 404);
+        }
+        await client.query("DELETE FROM watch_history WHERE series_id = $1", [seriesId]);
+        await client.query("DELETE FROM video_episodes WHERE series_id = $1", [seriesId]);
+        await client.query("DELETE FROM video_series WHERE id = $1", [seriesId]);
+        await client.query("COMMIT");
+        return json({ success: true, message: "Video dan riwayat tontonan berhasil dihapus dari VidooCash. Video asli di OK.ru tetap tersimpan.", video: found.rows[0] });
       } catch (error) {
-        console.error("Admin video delete error:", error.message);
-        return databaseUnavailable("Gagal menghapus video dari katalog.");
+        if (client) await client.query("ROLLBACK").catch(() => {});
+        console.error("Admin permanent video delete error:", error.message);
+        return databaseUnavailable("Gagal menghapus video dan riwayat tontonan.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
