@@ -1555,7 +1555,7 @@ export default {
       const description = String(body.description || "").trim().slice(0, 3000);
       if (!/^\d{5,30}$/.test(videoId) || !title) return json({ success: false, message: "ID video OK.ru atau judul tidak valid." }, 400);
       try {
-        const params = { vid: videoId, title, publish: "true" };
+        const params = { vid: videoId, title };
         if (description) params.description = description;
         await okruApiCall(env, "video.update", params);
         return json({
