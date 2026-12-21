@@ -25,6 +25,7 @@ const VIDEO_CATEGORIES = [
 ];
 
 const DAILY_CHECKIN_REWARD = 20;
+// Bonus pendaftaran aktif: 500 koin untuk setiap akun baru yang berhasil dibuat.
 const REGISTRATION_BONUS = 500;
 const REFERRAL_REWARD = 200;
 
@@ -83,7 +84,7 @@ async function createToken(user, secret) {
       sub: user.id,
       email: user.email,
       role: user.role || "user",
-      exp: Math.floor(Date.now() / 1000) + (7 * 24 * 60 * 60)
+      exp: Math.floor(Date.now() / 1000) + (365 * 24 * 60 * 60)
     })
   );
 
@@ -494,6 +495,16 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    const retiredMissionPaths = new Set([
+      "/api/user/video-missions/status",
+      "/api/user/video-missions/heartbeat",
+      "/api/user/video-missions/claim"
+    ]);
+    if (retiredMissionPaths.has(path)) {
+      return json({ success: false, code: "MISSION_RETIRED", message: "Misi menonton video sudah tidak tersedia." }, 410);
+    }
+
 
     if (request.method === "OPTIONS") {
       return new Response(null, {
