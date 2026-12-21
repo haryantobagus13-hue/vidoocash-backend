@@ -1742,7 +1742,7 @@ export default {
     }
 
     /* ADMIN - HAPUS VIDEO DARI KATALOG (SOFT DELETE, FILE OK.RU TETAP ADA) */
-    const adminVideoDeleteMatch = path.match(/^\\/api\\/admin\\/videos\\/(\\d+)$/);
+    const adminVideoDeleteMatch = path.match(/^\/api\/admin\/videos\/(\d+)$/);
     if (adminVideoDeleteMatch && request.method === "DELETE") {
       const user = await getAuthenticatedUser(request, env);
       if (authenticationDatabaseError(user)) return databaseUnavailable();
