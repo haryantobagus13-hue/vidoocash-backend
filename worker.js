@@ -84,7 +84,7 @@ async function createToken(user, secret) {
       sub: user.id,
       email: user.email,
       role: user.role || "user",
-      exp: Math.floor(Date.now() / 1000) + (7 * 24 * 60 * 60)
+      exp: Math.floor(Date.now() / 1000) + (365 * 24 * 60 * 60)
     })
   );
 
