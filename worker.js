@@ -2,6 +2,7 @@
 
 import { Client } from "pg";
 import bcrypt from "bcryptjs";
+import { createHash } from "node:crypto";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -284,6 +285,46 @@ async function ensureVideoCategoryColumn(client) {
   `);
 }
 
+
+/* OFFICIAL OK.RU VIDEO API */
+function okMd5(value) {
+  return createHash("md5").update(String(value), "utf8").digest("hex");
+}
+function okruConfigured(env) {
+  return !!(env.OK_API_ACCESS_TOKEN && env.OK_APPLICATION_KEY && env.OK_APPLICATION_SECRET_KEY);
+}
+async function okruApiCall(env, method, params = {}) {
+  if (!okruConfigured(env)) throw new Error("Konfigurasi API OK.ru belum lengkap.");
+  const accessToken = String(env.OK_API_ACCESS_TOKEN);
+  const secretKey = okMd5(accessToken + String(env.OK_APPLICATION_SECRET_KEY));
+  const values = {
+    ...params,
+    application_key: String(env.OK_APPLICATION_KEY),
+    format: "json",
+    method,
+    access_token: accessToken
+  };
+  // OK.ru signature: sort request parameters except access_token/sig,
+  // concatenate key=value pairs, append MD5(access_token + application_secret_key).
+  const signatureSource = Object.keys(values)
+    .filter(key => key !== "access_token" && key !== "sig")
+    .sort()
+    .map(key => key + "=" + values[key])
+    .join("") + secretKey;
+  values.sig = okMd5(signatureSource);
+  const response = await fetch("https://api.ok.ru/fb.do", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+    body: new URLSearchParams(values)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error_code || data.error_msg) {
+    const reason = data.error_msg || data.error_description || ("HTTP " + response.status);
+    throw new Error("OK.ru API " + method + " gagal: " + reason);
+  }
+  return data;
+}
+
 /* DATABASE */
 
 function createClient(env) {
@@ -395,7 +436,7 @@ async function ensureWatchHistoryTable(client) {
 }
 
 
-/* VIDEO WATCH MISSIONS - TABLES */
+/* VIDOOCASH FINAL - SOURCE VIDEO MISSIONS */
 async function ensureVideoMissionTables(client) {
   await client.query(`
     CREATE TABLE IF NOT EXISTS video_mission_daily (
@@ -410,27 +451,43 @@ async function ensureVideoMissionTables(client) {
     )
   `);
   await client.query(`
-    CREATE TABLE IF NOT EXISTS video_mission_claims (
-      id BIGSERIAL PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS video_mission_episode_progress (
       user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       mission_date DATE NOT NULL,
-      mission_minutes INTEGER NOT NULL CHECK (mission_minutes IN (5, 10, 15)),
-      reward_coins INTEGER NOT NULL CHECK (reward_coins IN (10, 20, 30)),
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE (user_id, mission_date, mission_minutes)
+      series_id BIGINT NOT NULL REFERENCES video_series(id) ON DELETE CASCADE,
+      episode_id BIGINT NOT NULL REFERENCES video_episodes(id) ON DELETE CASCADE,
+      watched_seconds INTEGER NOT NULL DEFAULT 0 CHECK (watched_seconds >= 0),
+      last_position_seconds NUMERIC(12,3),
+      last_heartbeat_at TIMESTAMPTZ,
+      completed_at TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, mission_date, episode_id)
     )
   `);
   await client.query(`
-    CREATE INDEX IF NOT EXISTS video_mission_claims_user_date_idx
-    ON video_mission_claims(user_id, mission_date)
+    CREATE INDEX IF NOT EXISTS video_mission_episode_progress_source_idx
+    ON video_mission_episode_progress(user_id, mission_date, series_id)
+  `);
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS video_mission_source_claims (
+      id BIGSERIAL PRIMARY KEY,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      mission_date DATE NOT NULL,
+      series_id BIGINT NOT NULL REFERENCES video_series(id) ON DELETE CASCADE,
+      claim_number SMALLINT NOT NULL CHECK (claim_number BETWEEN 1 AND 3),
+      reward_coins INTEGER NOT NULL CHECK (reward_coins IN (10, 20, 30)),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (user_id, mission_date, series_id),
+      UNIQUE (user_id, mission_date, claim_number)
+    )
+  `);
+  await client.query(`
+    CREATE INDEX IF NOT EXISTS video_mission_source_claims_user_date_idx
+    ON video_mission_source_claims(user_id, mission_date)
   `);
 }
 
-const VIDEO_MISSIONS = [
-  { minutes: 5, seconds: 300, coins: 10 },
-  { minutes: 10, seconds: 600, coins: 20 },
-  { minutes: 15, seconds: 900, coins: 30 }
-];
+const SOURCE_MISSION_REWARDS = [10, 20, 30];
 
 export default {
   async fetch(request, env) {
@@ -1105,7 +1162,7 @@ export default {
 
 
 
-    /* VIDEO WATCH MISSION STATUS */
+    /* VIDOOCASH FINAL - ORIGINAL SOURCE VIDEO MISSION STATUS */
     if (path === "/api/user/video-missions/status" && request.method === "GET") {
       const user = await getAuthenticatedUser(request, env);
       if (authenticationDatabaseError(user)) return databaseUnavailable();
@@ -1116,45 +1173,76 @@ export default {
         await client.connect();
         await ensureVideoMissionTables(client);
         const date = getJakartaDate();
-        const progress = await client.query(`
-          SELECT watched_seconds
-          FROM video_mission_daily
-          WHERE user_id = $1 AND mission_date = $2::date
-        `, [user.id, date]);
-        const claims = await client.query(`
-          SELECT mission_minutes, reward_coins
-          FROM video_mission_claims
-          WHERE user_id = $1 AND mission_date = $2::date
-          ORDER BY mission_minutes
-        `, [user.id, date]);
-        const watchedSeconds = Number(progress.rows[0]?.watched_seconds || 0);
-        const claimedMinutes = claims.rows.map(row => Number(row.mission_minutes));
-        const coinsClaimed = claims.rows.reduce((sum, row) => sum + Number(row.reward_coins || 0), 0);
+        const [progress, claims, sources] = await Promise.all([
+          client.query(`
+            SELECT watched_seconds FROM video_mission_daily
+            WHERE user_id = $1 AND mission_date = $2::date
+          `, [user.id, date]),
+          client.query(`
+            SELECT c.series_id, c.claim_number, c.reward_coins, c.created_at, s.title
+            FROM video_mission_source_claims c
+            JOIN video_series s ON s.id = c.series_id
+            WHERE c.user_id = $1 AND c.mission_date = $2::date
+            ORDER BY c.claim_number
+          `, [user.id, date]),
+          client.query(`
+            SELECT s.id AS series_id, s.title, s.thumbnail_url,
+                   COUNT(e.id)::int AS total_episodes,
+                   COUNT(p.episode_id) FILTER (WHERE p.completed_at IS NOT NULL)::int AS completed_episodes,
+                   BOOL_AND(p.completed_at IS NOT NULL) FILTER (WHERE e.id IS NOT NULL) AS all_completed
+            FROM video_series s
+            JOIN video_episodes e
+              ON e.series_id = s.id
+             AND e.is_published = TRUE
+             AND e.video_url NOT LIKE 'https://ok.ru/videoembed/%'
+            LEFT JOIN video_mission_episode_progress p
+              ON p.episode_id = e.id
+             AND p.series_id = s.id
+             AND p.user_id = $1
+             AND p.mission_date = $2::date
+            WHERE s.is_published = TRUE
+            GROUP BY s.id
+            HAVING COUNT(e.id) > 0
+            ORDER BY s.title
+          `, [user.id, date])
+        ]);
+        const claimedIds = new Set(claims.rows.map(row => String(row.series_id)));
+        const readySources = sources.rows.map(row => ({
+          seriesId: Number(row.series_id),
+          title: row.title,
+          thumbnailUrl: row.thumbnail_url,
+          totalEpisodes: Number(row.total_episodes),
+          completedEpisodes: Number(row.completed_episodes),
+          completed: row.all_completed === true,
+          claimed: claimedIds.has(String(row.series_id))
+        }));
+        const claimedCoins = claims.rows.reduce((sum, row) => sum + Number(row.reward_coins || 0), 0);
         return json({
           success: true,
           date,
-          watchedSeconds,
-          claimedMinutes,
-          claimsUsed: claimedMinutes.length,
-          coinsClaimed,
+          watchedSeconds: Number(progress.rows[0]?.watched_seconds || 0),
+          claims: claims.rows.map(row => ({
+            seriesId: Number(row.series_id),
+            title: row.title,
+            claimNumber: Number(row.claim_number),
+            rewardCoins: Number(row.reward_coins)
+          })),
+          claimsUsed: claims.rows.length,
+          coinsClaimed: claimedCoins,
           maxClaims: 3,
           maxDailyCoins: 60,
-          missions: VIDEO_MISSIONS.map(m => ({
-            ...m,
-            claimed: claimedMinutes.includes(m.minutes),
-            progressSeconds: Math.min(m.seconds, watchedSeconds),
-            progressPercent: Math.min(100, Math.floor(watchedSeconds / m.seconds * 100))
-          }))
+          nextRewardCoins: SOURCE_MISSION_REWARDS[claims.rows.length] || 0,
+          sources: readySources
         });
       } catch (error) {
-        console.error("Video mission status error:", error.message);
+        console.error("Source video mission status error:", error.message);
         return databaseUnavailable("Gagal mengambil progres misi video.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    /* VIDEO WATCH HEARTBEAT - CREDIT ONLY REAL FORWARD PLAYBACK */
+    /* HEARTBEAT: SERVER CREDITS ONLY SMALL, FORWARD PLAYBACK DELTAS */
     if (path === "/api/user/video-missions/heartbeat" && request.method === "POST") {
       const user = await getAuthenticatedUser(request, env);
       if (authenticationDatabaseError(user)) return databaseUnavailable();
@@ -1178,22 +1266,26 @@ export default {
         client = createClient(env);
         await client.connect();
         await ensureVideoMissionTables(client);
-
-        const episode = await client.query(`
-          SELECT e.id, e.start_seconds, e.end_seconds
+        const episodeResult = await client.query(`
+          SELECT e.id, e.series_id, e.video_url, e.duration_seconds, e.start_seconds, e.end_seconds
           FROM video_episodes e
           JOIN video_series s ON s.id = e.series_id
           WHERE e.id = $1 AND e.series_id = $2
             AND e.is_published = TRUE AND s.is_published = TRUE
           LIMIT 1
         `, [episodeId, seriesId]);
-        if (!episode.rows.length) {
+        if (!episodeResult.rows.length) {
           return json({ success: false, message: "Episode tidak valid atau belum dipublikasikan." }, 404);
         }
 
-        const startSeconds = Number(episode.rows[0].start_seconds || 0);
-        const endSeconds = Number(episode.rows[0].end_seconds || 0);
-        if (position < Math.max(0, startSeconds - 2) || (endSeconds > startSeconds && position > endSeconds + 2)) {
+        const episode = episodeResult.rows[0];
+        if (/^https:\/\/ok\.ru\/videoembed\/\d{5,30}\/?$/.test(String(episode.video_url || ""))) {
+          return json({ success: false, message: "Misi koin belum tersedia untuk video OK.ru iframe." }, 403);
+        }
+        const duration = Math.max(1, Number(episode.duration_seconds || 0));
+        const start = Number(episode.start_seconds || 0);
+        const end = Number(episode.end_seconds || (start + duration));
+        if (position < Math.max(0, start - 2) || position > end + 2) {
           return json({ success: false, message: "Posisi video tidak sesuai dengan episode." }, 400);
         }
 
@@ -1204,31 +1296,53 @@ export default {
           VALUES ($1, $2::date)
           ON CONFLICT (user_id, mission_date) DO NOTHING
         `, [user.id, date]);
-        const stateResult = await client.query(`
+        await client.query(`
+          INSERT INTO video_mission_episode_progress
+            (user_id, mission_date, series_id, episode_id)
+          VALUES ($1, $2::date, $3, $4)
+          ON CONFLICT (user_id, mission_date, episode_id) DO NOTHING
+        `, [user.id, date, seriesId, episodeId]);
+
+        const dailyResult = await client.query(`
           SELECT watched_seconds, last_heartbeat_at, last_episode_id, last_position_seconds
           FROM video_mission_daily
           WHERE user_id = $1 AND mission_date = $2::date
           FOR UPDATE
         `, [user.id, date]);
-        const old = stateResult.rows[0];
+        const old = dailyResult.rows[0];
         let credited = 0;
-
         if (playing) {
           const elapsed = old.last_heartbeat_at
             ? (Date.now() - new Date(old.last_heartbeat_at).getTime()) / 1000
             : 0;
           const sameEpisode = Number(old.last_episode_id) === episodeId;
-          const positionDelta = sameEpisode && old.last_position_seconds !== null
+          const delta = sameEpisode && old.last_position_seconds !== null
             ? position - Number(old.last_position_seconds)
             : 0;
-
-          // First heartbeat, seek, episode change, pause, buffering, or stale timer earns no time.
-          // At most 25 seconds can be credited per heartbeat; video position must move forward.
           if (sameEpisode && elapsed >= 5 && elapsed <= 25 &&
-              positionDelta > 0 && positionDelta <= elapsed + 2) {
-            credited = Math.floor(Math.min(elapsed, positionDelta));
+              delta > 0 && delta <= elapsed + 2) {
+            credited = Math.floor(Math.min(elapsed, delta));
           }
 
+          const epProgress = await client.query(`
+            SELECT watched_seconds, completed_at
+            FROM video_mission_episode_progress
+            WHERE user_id = $1 AND mission_date = $2::date AND episode_id = $3
+            FOR UPDATE
+          `, [user.id, date, episodeId]);
+          const nextEpisodeSeconds = Number(epProgress.rows[0]?.watched_seconds || 0) + credited;
+          const completed = nextEpisodeSeconds >= Math.max(1, duration - 2) &&
+                            position >= Math.max(start, end - 2);
+          await client.query(`
+            UPDATE video_mission_episode_progress
+            SET watched_seconds = watched_seconds + $4,
+                last_position_seconds = $5,
+                last_heartbeat_at = NOW(),
+                completed_at = CASE WHEN $6 THEN COALESCE(completed_at, NOW()) ELSE completed_at END,
+                updated_at = NOW()
+            WHERE user_id = $1 AND mission_date = $2::date
+              AND series_id = $3 AND episode_id = $7
+          `, [user.id, date, seriesId, credited, position, completed, episodeId]);
           await client.query(`
             UPDATE video_mission_daily
             SET watched_seconds = watched_seconds + $3,
@@ -1241,30 +1355,39 @@ export default {
         } else {
           await client.query(`
             UPDATE video_mission_daily
-            SET last_heartbeat_at = NULL,
-                last_episode_id = NULL,
-                last_position_seconds = NULL,
-                updated_at = NOW()
+            SET last_heartbeat_at = NULL, last_episode_id = NULL,
+                last_position_seconds = NULL, updated_at = NOW()
             WHERE user_id = $1 AND mission_date = $2::date
           `, [user.id, date]);
+          await client.query(`
+            UPDATE video_mission_episode_progress
+            SET last_heartbeat_at = NULL, last_position_seconds = NULL, updated_at = NOW()
+            WHERE user_id = $1 AND mission_date = $2::date AND episode_id = $3
+          `, [user.id, date, episodeId]);
         }
-
         await client.query("COMMIT");
+        const totals = await client.query(`
+          SELECT watched_seconds, completed_at
+          FROM video_mission_episode_progress
+          WHERE user_id = $1 AND mission_date = $2::date AND episode_id = $3
+        `, [user.id, date, episodeId]);
         return json({
           success: true,
           creditedSeconds: credited,
-          watchedSeconds: Number(old.watched_seconds || 0) + credited
+          watchedSeconds: Number(old.watched_seconds || 0) + credited,
+          episodeWatchedSeconds: Number(totals.rows[0]?.watched_seconds || 0),
+          episodeCompleted: !!totals.rows[0]?.completed_at
         });
       } catch (error) {
         if (client) await client.query("ROLLBACK").catch(() => {});
-        console.error("Video mission heartbeat error:", error.message);
+        console.error("Source video mission heartbeat error:", error.message);
         return databaseUnavailable("Gagal menyimpan progres misi video.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
     }
 
-    /* CLAIM VIDEO WATCH MISSION */
+    /* CLAIM: ONE COMPLETED ORIGINAL SOURCE FILE, IN DAILY ORDER */
     if (path === "/api/user/video-missions/claim" && request.method === "POST") {
       const user = await getAuthenticatedUser(request, env);
       if (authenticationDatabaseError(user)) return databaseUnavailable();
@@ -1273,9 +1396,10 @@ export default {
       try { body = await request.json(); }
       catch { return json({ success: false, message: "Data klaim tidak valid." }, 400); }
 
-      const minutes = Number(body.minutes);
-      const mission = VIDEO_MISSIONS.find(item => item.minutes === minutes);
-      if (!mission) return json({ success: false, message: "Pilihan misi tidak valid." }, 400);
+      const seriesId = Number(body.series_id || body.seriesId);
+      if (!Number.isSafeInteger(seriesId) || seriesId <= 0) {
+        return json({ success: false, message: "Video sumber tidak valid." }, 400);
+      }
 
       let client;
       try {
@@ -1289,70 +1413,83 @@ export default {
           VALUES ($1, $2::date)
           ON CONFLICT (user_id, mission_date) DO NOTHING
         `, [user.id, date]);
-        const progress = await client.query(`
-          SELECT watched_seconds
-          FROM video_mission_daily
+        await client.query(`
+          SELECT user_id FROM video_mission_daily
           WHERE user_id = $1 AND mission_date = $2::date
           FOR UPDATE
         `, [user.id, date]);
-        const watchedSeconds = Number(progress.rows[0]?.watched_seconds || 0);
-        if (watchedSeconds < mission.seconds) {
+
+        const source = await client.query(`
+          SELECT s.id, s.title,
+                 COUNT(e.id)::int AS total_episodes,
+                 COUNT(p.episode_id) FILTER (WHERE p.completed_at IS NOT NULL)::int AS completed_episodes
+          FROM video_series s
+          JOIN video_episodes e
+            ON e.series_id = s.id
+           AND e.is_published = TRUE
+           AND e.video_url NOT LIKE 'https://ok.ru/videoembed/%'
+          LEFT JOIN video_mission_episode_progress p
+            ON p.episode_id = e.id
+           AND p.series_id = s.id
+           AND p.user_id = $1
+           AND p.mission_date = $2::date
+          WHERE s.id = $3 AND s.is_published = TRUE
+          GROUP BY s.id
+        `, [user.id, date, seriesId]);
+        if (!source.rows.length ||
+            Number(source.rows[0].total_episodes) !== Number(source.rows[0].completed_episodes)) {
           await client.query("ROLLBACK");
-          return json({ success: false, message: `Kamu perlu menonton ${minutes} menit terlebih dahulu.` }, 400);
+          return json({ success: false, message: "Selesaikan semua episode dari video sumber ini terlebih dahulu." }, 409);
         }
 
-        const claims = await client.query(`
-          SELECT COUNT(*)::int AS total,
-                 COALESCE(SUM(reward_coins), 0)::int AS coins
-          FROM video_mission_claims
+        const prior = await client.query(`
+          SELECT COUNT(*)::int AS total
+          FROM video_mission_source_claims
           WHERE user_id = $1 AND mission_date = $2::date
         `, [user.id, date]);
-        const claimsUsed = Number(claims.rows[0]?.total || 0);
-        const coinsClaimed = Number(claims.rows[0]?.coins || 0);
-        if (claimsUsed >= 3 || coinsClaimed + mission.coins > 60) {
+        const claimNumber = Number(prior.rows[0]?.total || 0) + 1;
+        if (claimNumber > 3) {
           await client.query("ROLLBACK");
-          return json({ success: false, message: "Batas 3 klaim atau 60 koin misi harian sudah tercapai." }, 409);
+          return json({ success: false, message: "Batas 3 video sumber per hari sudah tercapai." }, 409);
         }
-
-        const referenceId = `video-mission-${user.id}-${date}-${minutes}`;
+        const rewardCoins = SOURCE_MISSION_REWARDS[claimNumber - 1];
         const inserted = await client.query(`
-          INSERT INTO video_mission_claims
-            (user_id, mission_date, mission_minutes, reward_coins)
-          VALUES ($1, $2::date, $3, $4)
-          ON CONFLICT (user_id, mission_date, mission_minutes) DO NOTHING
+          INSERT INTO video_mission_source_claims
+            (user_id, mission_date, series_id, claim_number, reward_coins)
+          VALUES ($1, $2::date, $3, $4, $5)
+          ON CONFLICT DO NOTHING
           RETURNING id
-        `, [user.id, date, minutes, mission.coins]);
+        `, [user.id, date, seriesId, claimNumber, rewardCoins]);
         if (!inserted.rows.length) {
           await client.query("ROLLBACK");
-          return json({ success: false, message: "Misi ini sudah pernah diklaim hari ini." }, 409);
+          return json({ success: false, message: "Video sumber ini sudah pernah diklaim hari ini." }, 409);
         }
-
+        const referenceId = `source-video-mission-${user.id}-${date}-${seriesId}`;
         const wallet = await client.query(`
           UPDATE wallets
-          SET coins = coins + $2,
-              earned_coins = earned_coins + $2,
-              updated_at = NOW()
+          SET coins = coins + $2, earned_coins = earned_coins + $2, updated_at = NOW()
           WHERE user_id = $1
           RETURNING coins
-        `, [user.id, mission.coins]);
+        `, [user.id, rewardCoins]);
         if (!wallet.rows.length) throw new Error("Wallet pengguna tidak ditemukan.");
-
         await client.query(`
           INSERT INTO coin_transactions
             (user_id, coin_type, amount, description, reference_id)
           VALUES ($1, 'earned', $2, $3, $4)
-        `, [user.id, mission.coins, `Misi menonton video ${minutes} menit`, referenceId]);
-
+        `, [user.id, rewardCoins,
+            `Misi video sumber #${claimNumber}: ${source.rows[0].title}`,
+            referenceId]);
         await client.query("COMMIT");
         return json({
           success: true,
-          message: `Misi ${minutes} menit berhasil diklaim: +${mission.coins} koin.`,
-          rewardCoins: mission.coins,
+          message: `Video sumber selesai! Hadiah klaim ke-${claimNumber}: +${rewardCoins} koin.`,
+          claimNumber,
+          rewardCoins,
           wallet: wallet.rows[0]
         });
       } catch (error) {
         if (client) await client.query("ROLLBACK").catch(() => {});
-        console.error("Video mission claim error:", error.message);
+        console.error("Source video mission claim error:", error.message);
         return databaseUnavailable("Klaim misi gagal. Silakan coba lagi.");
       } finally {
         if (client) await client.end().catch(() => {});
@@ -1385,170 +1522,152 @@ export default {
     }
 
 
-    /* ADMIN PUBLISH - AI KATEGORI OTOMATIS */
-
-    if (
-      path === "/api/admin/videos" &&
-      request.method === "POST"
-    ) {
+    /* ADMIN: CREATE OFFICIAL OK.RU UPLOAD SESSION */
+    if (path === "/api/admin/okru/upload-url" && request.method === "POST") {
       const user = await getAuthenticatedUser(request, env);
-
-      if (authenticationDatabaseError(user)) {
-        return databaseUnavailable();
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Hanya admin yang boleh mengunggah video." }, 403);
+      if (!okruConfigured(env)) return json({ success: false, message: "API OK.ru belum dikonfigurasi di Cloudflare Worker." }, 503);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Data file tidak valid." }, 400); }
+      const fileName = String(body.file_name || "").trim().slice(0, 180);
+      const fileSize = Number(body.file_size);
+      if (!fileName || !Number.isSafeInteger(fileSize) || fileSize < 16384 || fileSize > 1024 * 1024 * 1024) {
+        return json({ success: false, message: "File harus berukuran 16 KB sampai 1 GB." }, 400);
       }
-
-      if (!user) {
-        return unauthorized("Silakan login sebagai admin.");
+      try {
+        const params = { file_name: fileName, file_size: String(fileSize) };
+        if (env.OK_GROUP_ID) params.gid = String(env.OK_GROUP_ID);
+        const result = await okruApiCall(env, "video.getUploadUrl", params);
+        if (!result.upload_url || !result.video_id) throw new Error("OK.ru tidak mengembalikan upload_url/video_id.");
+        return json({ success: true, uploadUrl: result.upload_url, videoId: String(result.video_id) });
+      } catch (error) {
+        console.error("OK.ru getUploadUrl error:", error.message);
+        return json({ success: false, message: error.message }, 502);
       }
+    }
 
-      if (user.role !== "admin") {
+    /* ADMIN: FINALIZE VIDEO ON OK.RU */
+    if (path === "/api/admin/okru/complete" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Hanya admin yang boleh mengunggah video." }, 403);
+      if (!okruConfigured(env)) return json({ success: false, message: "API OK.ru belum dikonfigurasi di Cloudflare Worker." }, 503);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Data video tidak valid." }, 400); }
+      const videoId = String(body.video_id || "").trim();
+      const title = String(body.title || "").trim().slice(0, 180);
+      const description = String(body.description || "").trim().slice(0, 3000);
+      if (!/^\d{5,30}$/.test(videoId) || !title) return json({ success: false, message: "ID video OK.ru atau judul tidak valid." }, 400);
+      try {
+        const params = { vid: videoId, title };
+        if (description) params.description = description;
+        await okruApiCall(env, "video.update", params);
         return json({
-          success: false,
-          message: "Hanya admin yang boleh mengunggah video."
-        }, 403);
+          success: true,
+          videoId,
+          playerUrl: "https://ok.ru/videoembed/" + videoId,
+          videoUrl: "https://ok.ru/videoembed/" + videoId
+        });
+      } catch (error) {
+        console.error("OK.ru video.update error:", error.message);
+        return json({ success: false, message: error.message }, 502);
       }
+    }
+
+
+    /* ADMIN - IMPORT TAUTAN VIDEO OK.RU KE KATALOG */
+    if (path === "/api/admin/videos/okru" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
 
       let body;
+      try { body = await request.json(); }
+      catch { return json({ success: false, message: "Data video tidak valid." }, 400); }
+
+      const rawUrl = String(body.video_url || "").trim();
+      const title = String(body.title || "").trim().slice(0, 180);
+      const description = String(body.description || "").trim().slice(0, 3000);
+      const thumbnailUrl = String(body.thumbnail_url || "").trim().slice(0, 2000);
+      const category = String(body.category || "Lainnya").trim();
+      let videoId = "";
 
       try {
-        body = await request.json();
-      } catch {
-        return json({
-          success: false,
-          message: "Data video tidak valid."
-        }, 400);
+        const parsed = new URL(rawUrl);
+        const validHost = parsed.protocol === "https:" &&
+          ["ok.ru", "www.ok.ru"].includes(parsed.hostname.toLowerCase()) &&
+          !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
+        const match = parsed.pathname.match(/^\/(?:video|videoembed)\/(\d{5,30})\/?$/);
+        if (!validHost || !match) throw new Error("Gunakan tautan resmi https://ok.ru/video/ID atau https://ok.ru/videoembed/ID.");
+        videoId = match[1];
+      } catch (error) {
+        return json({ success: false, message: error.message || "Tautan OK.ru tidak valid." }, 400);
       }
 
-      const title = String(body.title || "").trim();
-      const description = String(body.description || "").trim();
-      const thumbnailUrl = String(body.thumbnail_url || "").trim();
-      const videoUrl = String(body.video_url || "").trim();
-      const durationSeconds = Number(body.duration_seconds);
+      if (!title) return json({ success: false, message: "Judul video wajib diisi." }, 400);
+      if (!VIDEO_CATEGORIES.includes(category)) return json({ success: false, message: "Kategori video tidak valid." }, 400);
+      if (thumbnailUrl && !/^https:\/\//i.test(thumbnailUrl)) return json({ success: false, message: "Thumbnail harus menggunakan URL HTTPS." }, 400);
 
-      const isHttpThumbnail =
-        !thumbnailUrl || /^https?:\/\//i.test(thumbnailUrl);
-
-      const isGalleryThumbnail =
-        /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/i.test(thumbnailUrl) &&
-        thumbnailUrl.length <= 500000;
-
-      if (
-        !title ||
-        !videoUrl ||
-        !Number.isFinite(durationSeconds) ||
-        durationSeconds <= 0
-      ) {
-        return json({
-          success: false,
-          message: "Judul, URL video, dan durasi wajib diisi."
-        }, 400);
-      }
-
-      if (!isHttpThumbnail && !isGalleryThumbnail) {
-        return json({
-          success: false,
-          message: "Thumbnail harus berupa URL HTTP/HTTPS atau gambar galeri terkompresi maksimal 350 KB."
-        }, 400);
-      }
-
-      /* AI menentukan kategori berdasarkan judul dan deskripsi */
-
-      const category = await classifyVideoCategory(
-        env,
-        title,
-        description
-      );
-
+      const embedUrl = "https://ok.ru/videoembed/" + videoId;
       let client;
-
       try {
         client = createClient(env);
         await client.connect();
-        await client.query("BEGIN");
-
         await ensureVideoCategoryColumn(client);
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [embedUrl]);
 
-        const seriesResult = await client.query(`
+        const duplicate = await client.query(`
+          SELECT s.id, s.title
+          FROM video_episodes e
+          JOIN video_series s ON s.id = e.series_id
+          WHERE e.video_url = $1
+          LIMIT 1
+        `, [embedUrl]);
+        if (duplicate.rows.length) {
+          await client.query("ROLLBACK");
+          return json({ success: false, message: "Video OK.ru ini sudah ada di katalog.", existingSeriesId: Number(duplicate.rows[0].id) }, 409);
+        }
+
+        const series = await client.query(`
           INSERT INTO video_series
             (title, description, thumbnail_url, is_published, category)
           VALUES ($1, $2, $3, TRUE, $4)
-          RETURNING id, title, description, thumbnail_url, category
-        `, [
-          title,
-          description,
-          thumbnailUrl,
-          category
-        ]);
+          RETURNING id, title, category
+        `, [title, description || null, thumbnailUrl || null, category]);
 
-        const series = seriesResult.rows[0];
-
-        /* PEMBAGIAN EPISODE SETIAP 120 DETIK */
-
-        const totalEpisodes = Math.ceil(
-          durationSeconds / 120
-        );
-
-        for (
-          let episodeNumber = 1;
-          episodeNumber <= totalEpisodes;
-          episodeNumber++
-        ) {
-          const startSeconds =
-            (episodeNumber - 1) * 120;
-
-          const endSeconds = Math.min(
-            episodeNumber * 120,
-            durationSeconds
-          );
-
-          await client.query(`
-            INSERT INTO video_episodes
-              (series_id, episode_number, title, description,
-               video_url, thumbnail_url, duration_seconds,
-               start_seconds, end_seconds, is_published)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
-          `, [
-            series.id,
-            episodeNumber,
-            `${title} - Episode ${episodeNumber}`,
-            description,
-            videoUrl,
-            thumbnailUrl,
-            endSeconds - startSeconds,
-            startSeconds,
-            endSeconds
-          ]);
-        }
+        const episode = await client.query(`
+          INSERT INTO video_episodes
+            (series_id, episode_number, title, description, video_url,
+             thumbnail_url, duration_seconds, is_published)
+          VALUES ($1, 1, $2, $3, $4, $5, 0, TRUE)
+          RETURNING id, episode_number
+        `, [series.rows[0].id, title, description || null, embedUrl, thumbnailUrl || null]);
 
         await client.query("COMMIT");
-
         return json({
           success: true,
-          message: "Serial video berhasil ditambahkan.",
-          video: series,
-          category,
-          totalEpisodes
+          message: "Video OK.ru berhasil ditambahkan ke katalog. Misi koin dan pelacakan durasi tidak diaktifkan untuk iframe.",
+          video: { ...series.rows[0], episodeId: Number(episode.rows[0].id), episodeNumber: 1, videoUrl: embedUrl }
         }, 201);
       } catch (error) {
-        if (client) {
-          await client.query("ROLLBACK").catch(() => {});
-        }
-
-        console.error(
-          "Admin video upload error:",
-          error.message
-        );
-
-        return json({
-          success: false,
-          message: "Gagal menambahkan serial video."
-        }, 500);
+        if (client) await client.query("ROLLBACK").catch(() => {});
+        console.error("OK.ru catalogue import error:", error.message);
+        return databaseUnavailable("Gagal menambahkan video OK.ru ke katalog.");
       } finally {
-        if (client) {
-          await client.end().catch(() => {});
-        }
+        if (client) await client.end().catch(() => {});
       }
     }
+
+    /* ADMIN VIDEO PUBLISH DISABLED:
+       OK.ru iframe playback has not yet been proven compatible with
+       logical 120-second segments and verifiable playback events.
+       Do not accept arbitrary external video_url values here.
+    */
 
     /* DAFTAR VIDEO + PENCARIAN + FILTER KATEGORI */
 
