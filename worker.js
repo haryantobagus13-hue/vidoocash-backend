@@ -1619,6 +1619,7 @@ export default {
         await client.connect();
         await ensureVideoCategoryColumn(client);
         await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [embedUrl]);
 
         const duplicate = await client.query(`
           SELECT s.id, s.title
