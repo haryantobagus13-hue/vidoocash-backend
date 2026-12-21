@@ -1865,7 +1865,7 @@ export default {
     }
 
     /* ADMIN - HAPUS PERMANEN FILM DARI VIDOOCASH, TERMASUK RIWAYAT */
-    const adminVideoDeleteMatch = path.match(/^\\/api\\/admin\\/videos\\/(\\d+)$/);
+    const adminVideoDeleteMatch = path.match(/^\/api\/admin\/videos\/(\d+)$/);
     if (adminVideoDeleteMatch && request.method === "DELETE") {
       const user = await getAuthenticatedUser(request, env);
       if (authenticationDatabaseError(user)) return databaseUnavailable();
