@@ -1847,11 +1847,10 @@ export default {
         await ensureVideoCategoryColumn(client);
         const result = await client.query(`
           SELECT s.id, s.title, s.category, s.thumbnail_url, s.created_at,
-                 s.status, s.planned_episode_count,
+                 s.status, s.planned_episode_count, s.is_published,
                  COUNT(e.id)::int AS total_episodes
           FROM video_series s
           LEFT JOIN video_episodes e ON e.series_id = s.id AND e.is_published = TRUE
-          WHERE s.is_published = TRUE
           GROUP BY s.id
           ORDER BY s.created_at DESC
           LIMIT 200
@@ -1860,6 +1859,34 @@ export default {
       } catch (error) {
         console.error("Admin video list error:", error.message);
         return databaseUnavailable("Gagal mengambil daftar video katalog.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* ADMIN - PULIHKAN / SEMBUNYIKAN SERIAL DARI KATALOG */
+    const adminVisibilityMatch = path.match(/^\/api\/admin\/videos\/(\d+)\/visibility$/);
+    if (adminVisibilityMatch && request.method === "PATCH") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Status katalog tidak valid." }, 400); }
+      if (typeof body.is_published !== "boolean") return json({ success: false, message: "is_published harus true atau false." }, 400);
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        const result = await client.query(
+          "UPDATE video_series SET is_published = $1 WHERE id = $2 RETURNING id, title, is_published",
+          [body.is_published, Number(adminVisibilityMatch[1])]
+        );
+        if (!result.rows.length) return json({ success: false, message: "Judul film tidak ditemukan." }, 404);
+        return json({ success: true, message: body.is_published ? "Video berhasil dipulihkan ke katalog." : "Video disembunyikan dari katalog.", video: result.rows[0] });
+      } catch (error) {
+        console.error("Admin video visibility error:", error.message);
+        return databaseUnavailable("Gagal mengubah visibilitas video.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
