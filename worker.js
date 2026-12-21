@@ -2,6 +2,7 @@
 
 import { Client } from "pg";
 import bcrypt from "bcryptjs";
+import { createHash } from "node:crypto";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -282,6 +283,40 @@ async function ensureVideoCategoryColumn(client) {
     ALTER TABLE video_series
     ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'Lainnya'
   `);
+}
+
+
+/* OFFICIAL OK.RU VIDEO API */
+function okMd5(value) {
+  return createHash("md5").update(String(value), "utf8").digest("hex");
+}
+function okruConfigured(env) {
+  return !!(env.OK_API_ACCESS_TOKEN && env.OK_APPLICATION_KEY && env.OK_APPLICATION_SECRET_KEY);
+}
+async function okruApiCall(env, method, params = {}) {
+  if (!okruConfigured(env)) throw new Error("Konfigurasi API OK.ru belum lengkap.");
+  const accessToken = String(env.OK_API_ACCESS_TOKEN);
+  const secretKey = okMd5(accessToken + String(env.OK_APPLICATION_SECRET_KEY));
+  const values = {
+    ...params,
+    application_key: String(env.OK_APPLICATION_KEY),
+    format: "json",
+    method,
+    access_token: accessToken
+  };
+  const signatureSource = Object.keys(values).sort().map(key => key + "=" + values[key]).join("") + secretKey;
+  values.sig = okMd5(signatureSource);
+  const response = await fetch("https://api.ok.ru/fb.do", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+    body: new URLSearchParams(values)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error_code || data.error_msg) {
+    const reason = data.error_msg || data.error_description || ("HTTP " + response.status);
+    throw new Error("OK.ru API " + method + " gagal: " + reason);
+  }
+  return data;
 }
 
 /* DATABASE */
@@ -1473,6 +1508,61 @@ export default {
       }
     }
 
+
+    /* ADMIN: CREATE OFFICIAL OK.RU UPLOAD SESSION */
+    if (path === "/api/admin/okru/upload-url" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Hanya admin yang boleh mengunggah video." }, 403);
+      if (!okruConfigured(env)) return json({ success: false, message: "API OK.ru belum dikonfigurasi di Cloudflare Worker." }, 503);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Data file tidak valid." }, 400); }
+      const fileName = String(body.file_name || "").trim().slice(0, 180);
+      const fileSize = Number(body.file_size);
+      if (!fileName || !Number.isSafeInteger(fileSize) || fileSize < 16384 || fileSize > 1024 * 1024 * 1024) {
+        return json({ success: false, message: "File harus berukuran 16 KB sampai 1 GB." }, 400);
+      }
+      try {
+        const params = { file_name: fileName, file_size: String(fileSize) };
+        if (env.OK_GROUP_ID) params.gid = String(env.OK_GROUP_ID);
+        const result = await okruApiCall(env, "video.getUploadUrl", params);
+        if (!result.upload_url || !result.video_id) throw new Error("OK.ru tidak mengembalikan upload_url/video_id.");
+        return json({ success: true, uploadUrl: result.upload_url, videoId: String(result.video_id) });
+      } catch (error) {
+        console.error("OK.ru getUploadUrl error:", error.message);
+        return json({ success: false, message: error.message }, 502);
+      }
+    }
+
+    /* ADMIN: FINALIZE VIDEO ON OK.RU */
+    if (path === "/api/admin/okru/complete" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Hanya admin yang boleh mengunggah video." }, 403);
+      if (!okruConfigured(env)) return json({ success: false, message: "API OK.ru belum dikonfigurasi di Cloudflare Worker." }, 503);
+      let body;
+      try { body = await request.json(); } catch { return json({ success: false, message: "Data video tidak valid." }, 400); }
+      const videoId = String(body.video_id || "").trim();
+      const title = String(body.title || "").trim().slice(0, 180);
+      const description = String(body.description || "").trim().slice(0, 3000);
+      if (!/^\d{5,30}$/.test(videoId) || !title) return json({ success: false, message: "ID video OK.ru atau judul tidak valid." }, 400);
+      try {
+        const params = { vid: videoId, title, publish: "true" };
+        if (description) params.description = description;
+        await okruApiCall(env, "video.update", params);
+        return json({
+          success: true,
+          videoId,
+          playerUrl: "https://ok.ru/videoembed/" + videoId,
+          videoUrl: "https://ok.ru/videoembed/" + videoId
+        });
+      } catch (error) {
+        console.error("OK.ru video.update error:", error.message);
+        return json({ success: false, message: error.message }, 502);
+      }
+    }
 
     /* ADMIN PUBLISH - AI KATEGORI OTOMATIS */
 
