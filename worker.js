@@ -1192,7 +1192,9 @@ export default {
                    BOOL_AND(p.completed_at IS NOT NULL) FILTER (WHERE e.id IS NOT NULL) AS all_completed
             FROM video_series s
             JOIN video_episodes e
-              ON e.series_id = s.id AND e.is_published = TRUE
+              ON e.series_id = s.id
+             AND e.is_published = TRUE
+             AND e.video_url NOT LIKE 'https://ok.ru/videoembed/%'
             LEFT JOIN video_mission_episode_progress p
               ON p.episode_id = e.id
              AND p.series_id = s.id
@@ -1423,7 +1425,9 @@ export default {
                  COUNT(p.episode_id) FILTER (WHERE p.completed_at IS NOT NULL)::int AS completed_episodes
           FROM video_series s
           JOIN video_episodes e
-            ON e.series_id = s.id AND e.is_published = TRUE
+            ON e.series_id = s.id
+           AND e.is_published = TRUE
+           AND e.video_url NOT LIKE 'https://ok.ru/videoembed/%'
           LEFT JOIN video_mission_episode_progress p
             ON p.episode_id = e.id
            AND p.series_id = s.id
