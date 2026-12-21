@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization"
 };
 
@@ -1706,6 +1706,65 @@ export default {
         if (client) await client.query("ROLLBACK").catch(() => {});
         console.error("OK.ru catalogue import error:", error.message);
         return databaseUnavailable("Gagal menambahkan video OK.ru ke katalog.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* ADMIN - DAFTAR VIDEO KATALOG */
+    if (path === "/api/admin/videos" && request.method === "GET") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        await ensureVideoCategoryColumn(client);
+        const result = await client.query(`
+          SELECT s.id, s.title, s.category, s.thumbnail_url, s.created_at,
+                 COUNT(e.id)::int AS total_episodes
+          FROM video_series s
+          LEFT JOIN video_episodes e ON e.series_id = s.id AND e.is_published = TRUE
+          WHERE s.is_published = TRUE
+          GROUP BY s.id
+          ORDER BY s.created_at DESC
+          LIMIT 200
+        `);
+        return json({ success: true, videos: result.rows });
+      } catch (error) {
+        console.error("Admin video list error:", error.message);
+        return databaseUnavailable("Gagal mengambil daftar video katalog.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
+    /* ADMIN - HAPUS VIDEO DARI KATALOG (SOFT DELETE, FILE OK.RU TETAP ADA) */
+    const adminVideoDeleteMatch = path.match(/^\\/api\\/admin\\/videos\\/(\\d+)$/);
+    if (adminVideoDeleteMatch && request.method === "DELETE") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+      const seriesId = Number(adminVideoDeleteMatch[1]);
+      if (!Number.isSafeInteger(seriesId) || seriesId <= 0) return json({ success: false, message: "ID video tidak valid." }, 400);
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        const result = await client.query(`
+          UPDATE video_series
+          SET is_published = FALSE
+          WHERE id = $1 AND is_published = TRUE
+          RETURNING id, title
+        `, [seriesId]);
+        if (!result.rows.length) return json({ success: false, message: "Video tidak ditemukan atau sudah dihapus dari katalog." }, 404);
+        return json({ success: true, message: "Video berhasil dihapus dari katalog VidooCash. Video asli di OK.ru tetap tersimpan.", video: result.rows[0] });
+      } catch (error) {
+        console.error("Admin video delete error:", error.message);
+        return databaseUnavailable("Gagal menghapus video dari katalog.");
       } finally {
         if (client) await client.end().catch(() => {});
       }
