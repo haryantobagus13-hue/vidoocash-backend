@@ -1570,6 +1570,91 @@ export default {
       }
     }
 
+
+    /* ADMIN - IMPORT TAUTAN VIDEO OK.RU KE KATALOG */
+    if (path === "/api/admin/videos/okru" && request.method === "POST") {
+      const user = await getAuthenticatedUser(request, env);
+      if (authenticationDatabaseError(user)) return databaseUnavailable();
+      if (!user) return unauthorized("Silakan login sebagai admin.");
+      if (user.role !== "admin") return json({ success: false, message: "Akses hanya untuk admin." }, 403);
+
+      let body;
+      try { body = await request.json(); }
+      catch { return json({ success: false, message: "Data video tidak valid." }, 400); }
+
+      const rawUrl = String(body.video_url || "").trim();
+      const title = String(body.title || "").trim().slice(0, 180);
+      const description = String(body.description || "").trim().slice(0, 3000);
+      const thumbnailUrl = String(body.thumbnail_url || "").trim().slice(0, 2000);
+      const category = String(body.category || "Lainnya").trim();
+      let videoId = "";
+
+      try {
+        const parsed = new URL(rawUrl);
+        const validHost = parsed.protocol === "https:" &&
+          ["ok.ru", "www.ok.ru"].includes(parsed.hostname.toLowerCase()) &&
+          !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
+        const match = parsed.pathname.match(/^\/(?:video|videoembed)\/(\d{5,30})\/?$/);
+        if (!validHost || !match) throw new Error("Gunakan tautan resmi https://ok.ru/video/ID atau https://ok.ru/videoembed/ID.");
+        videoId = match[1];
+      } catch (error) {
+        return json({ success: false, message: error.message || "Tautan OK.ru tidak valid." }, 400);
+      }
+
+      if (!title) return json({ success: false, message: "Judul video wajib diisi." }, 400);
+      if (!VIDEO_CATEGORIES.includes(category)) return json({ success: false, message: "Kategori video tidak valid." }, 400);
+      if (thumbnailUrl && !/^https:\/\//i.test(thumbnailUrl)) return json({ success: false, message: "Thumbnail harus menggunakan URL HTTPS." }, 400);
+
+      const embedUrl = "https://ok.ru/videoembed/" + videoId;
+      let client;
+      try {
+        client = createClient(env);
+        await client.connect();
+        await ensureVideoCategoryColumn(client);
+        await client.query("BEGIN");
+
+        const duplicate = await client.query(`
+          SELECT s.id, s.title
+          FROM video_episodes e
+          JOIN video_series s ON s.id = e.series_id
+          WHERE e.video_url = $1
+          LIMIT 1
+        `, [embedUrl]);
+        if (duplicate.rows.length) {
+          await client.query("ROLLBACK");
+          return json({ success: false, message: "Video OK.ru ini sudah ada di katalog.", existingSeriesId: Number(duplicate.rows[0].id) }, 409);
+        }
+
+        const series = await client.query(`
+          INSERT INTO video_series
+            (title, description, thumbnail_url, is_published, category)
+          VALUES ($1, $2, $3, TRUE, $4)
+          RETURNING id, title, category
+        `, [title, description || null, thumbnailUrl || null, category]);
+
+        const episode = await client.query(`
+          INSERT INTO video_episodes
+            (series_id, episode_number, title, description, video_url,
+             thumbnail_url, duration_seconds, is_published)
+          VALUES ($1, 1, $2, $3, $4, $5, 0, TRUE)
+          RETURNING id, episode_number
+        `, [series.rows[0].id, title, description || null, embedUrl, thumbnailUrl || null]);
+
+        await client.query("COMMIT");
+        return json({
+          success: true,
+          message: "Video OK.ru berhasil ditambahkan ke katalog. Misi koin dan pelacakan durasi tidak diaktifkan untuk iframe.",
+          video: { ...series.rows[0], episodeId: Number(episode.rows[0].id), episodeNumber: 1, videoUrl: embedUrl }
+        }, 201);
+      } catch (error) {
+        if (client) await client.query("ROLLBACK").catch(() => {});
+        console.error("OK.ru catalogue import error:", error.message);
+        return databaseUnavailable("Gagal menambahkan video OK.ru ke katalog.");
+      } finally {
+        if (client) await client.end().catch(() => {});
+      }
+    }
+
     /* ADMIN VIDEO PUBLISH DISABLED:
        OK.ru iframe playback has not yet been proven compatible with
        logical 120-second segments and verifiable playback events.
