@@ -1387,7 +1387,6 @@ export default {
            AND p.mission_date = $2::date
           WHERE s.id = $3 AND s.is_published = TRUE
           GROUP BY s.id
-          FOR UPDATE OF s
         `, [user.id, date, seriesId]);
         if (!source.rows.length ||
             Number(source.rows[0].total_episodes) !== Number(source.rows[0].completed_episodes)) {
